@@ -34,8 +34,8 @@ eps = 1e-08
 weight_decay = 0.05
 
 [training]
-batch_size = 8
-grad_accum_steps = 2
+batch_size = 16
+grad_accum_steps = 1
 max_grad_norm = 1.0
 z_loss_coefficient = 0.0
 
