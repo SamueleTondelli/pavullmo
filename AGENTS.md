@@ -28,7 +28,9 @@ and one shared single-GPU PretrainingTrainer used by local and Modal launchers.
   with RMSNorm, SwiGLU, RoPE and causal native scaled-dot-product attention.
   The model and architectural layers take `ModelConfig`. Context length is a
   hard limit; embedding dimension must divide evenly into attention heads and
-  each head dimension must be even.
+  each head dimension must be even. `model.num_kv_heads` enables GQA/MQA: zero
+  uses `attn_heads` (MHA), and positive values must divide `attn_heads`; K/V
+  and Canon-B widths follow the selected head count.
 - `model.split_qkv_projections` selects separate query/key/value parameters
   while retaining a concatenated attention projection in the forward pass.
   Its default is false. Inputs are integer IDs shaped `[batch, sequence]` and

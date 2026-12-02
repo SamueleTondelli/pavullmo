@@ -85,7 +85,9 @@ class CanonAttentionLayer(CausalDepthwiseConv):
     """Canon-B operates on concatenated Q, K and V projections."""
 
     def __init__(self, config: ModelConfig):
-        super().__init__(3 * config.embed_dim, config.canon_kernel_size)
+        kv_heads = config.num_kv_heads or config.attn_heads
+        kv_dimension = kv_heads * (config.embed_dim // config.attn_heads)
+        super().__init__(config.embed_dim + 2 * kv_dimension, config.canon_kernel_size)
 
 
 class CanonFFNLayer(CausalDepthwiseConv):
@@ -161,22 +163,26 @@ class CausalSelfAttention(nn.Module):
         embed_dimension = config.embed_dim
         bias = config.attn_bias
         head_dim = embed_dimension // num_heads
+        num_kv_heads = config.num_kv_heads or num_heads
+        kv_dimension = num_kv_heads * head_dim
         self.rope = RoPE(config)
         self.q_norm = nn.RMSNorm(head_dim) if config.qk_norm else nn.Identity()
         self.k_norm = nn.RMSNorm(head_dim) if config.qk_norm else nn.Identity()
         self.split_qkv_projections = config.split_qkv_projections
         if config.split_qkv_projections:
             self.q_proj = nn.Linear(embed_dimension, embed_dimension, bias=bias)
-            self.k_proj = nn.Linear(embed_dimension, embed_dimension, bias=bias)
-            self.v_proj = nn.Linear(embed_dimension, embed_dimension, bias=bias)
+            self.k_proj = nn.Linear(embed_dimension, kv_dimension, bias=bias)
+            self.v_proj = nn.Linear(embed_dimension, kv_dimension, bias=bias)
         else:
             # Preserve the original parameter layout and checkpoint keys.
-            self.c_attn = nn.Linear(embed_dimension, 3 * embed_dimension, bias=bias)
+            self.c_attn = nn.Linear(embed_dimension, embed_dimension + 2 * kv_dimension, bias=bias)
         # output projection
         self.c_proj = nn.Linear(embed_dimension, embed_dimension, bias=bias)
         # regularization
         self.dropout = config.dropout
         self.num_heads = num_heads
+        self.num_kv_heads = num_kv_heads
+        self.kv_dimension = kv_dimension
         self.embed_dimension = embed_dimension
 
         self.cb = CanonAttentionLayer(config) if config.canon_layers else None
@@ -201,12 +207,14 @@ class CausalSelfAttention(nn.Module):
         sequence_length = query_projected.size(1)
         head_dim = self.embed_dimension // self.num_heads
 
-        query, key, value = query_projected.chunk(3, -1)
+        query, key, value = query_projected.split(
+            (self.embed_dimension, self.kv_dimension, self.kv_dimension), dim=-1,
+        )
         query = query.view(
             batch_size, sequence_length, self.num_heads, head_dim
         ).transpose(1, 2)
         key = key.view(
-            batch_size, sequence_length, self.num_heads, head_dim
+            batch_size, sequence_length, self.num_kv_heads, head_dim
         ).transpose(1, 2)
 
         query = self.q_norm(query)
@@ -221,22 +229,24 @@ class CausalSelfAttention(nn.Module):
                         batch_size, sequence_length, self.embed_dimension
                     ),
                     key.transpose(1, 2).reshape(
-                        batch_size, sequence_length, self.embed_dimension
+                        batch_size, sequence_length, self.kv_dimension
                     ),
                     value,
                 ],
                 dim=-1,
             )
-            query, key, value = self.cb(projected).chunk(3, dim=-1)
+            query, key, value = self.cb(projected).split(
+                (self.embed_dimension, self.kv_dimension, self.kv_dimension), dim=-1,
+            )
             query = query.view(
                 batch_size, sequence_length, self.num_heads, head_dim
             ).transpose(1, 2)
             key = key.view(
-                batch_size, sequence_length, self.num_heads, head_dim
+                batch_size, sequence_length, self.num_kv_heads, head_dim
             ).transpose(1, 2)
 
         value = value.view(
-            batch_size, sequence_length, self.num_heads, head_dim
+            batch_size, sequence_length, self.num_kv_heads, head_dim
         ).transpose(1, 2)
         query = self.rope(query)
         key = self.rope(key)
@@ -253,6 +263,7 @@ class CausalSelfAttention(nn.Module):
             attn_mask=None,
             dropout_p=dropout,
             is_causal=True,
+            enable_gqa=self.num_kv_heads != self.num_heads,
         )
         y = y.transpose(1, 2).reshape(batch_size, -1, self.embed_dimension)
         return self.c_proj(y)

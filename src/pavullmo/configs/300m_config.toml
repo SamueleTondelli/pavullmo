@@ -1,0 +1,12 @@
+# Partial preset: provide name and explicit data paths in your run config or --override.
+# ~300M architecture inspired by Ai2's Olmicro (wide 8x SwiGLU FFN, head_dim=128, 2:1 GQA),
+# using only layers and features supported by this repository.
+
+[model]
+n_blocks = 18
+embed_dim = 768
+attn_heads = 6
+num_kv_heads = 3
+ffn_dim = 6144
+seq_len = 1024
+canon_layers = false

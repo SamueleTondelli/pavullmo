@@ -56,6 +56,10 @@ def _matches_training_signature(saved: Any, config: PretrainingConfig) -> bool:
                 **optimizer, "schedule": {name: value for name, value in optimizer["schedule"].items()
                                           if name != "total_steps"},
             }}
+    # Refactor checkpoints from the MHA-only branch predate this field.
+    if isinstance(saved, dict) and isinstance(saved.get("model"), dict):
+        if "num_kv_heads" not in saved["model"]:
+            saved = {**saved, "model": {**saved["model"], "num_kv_heads": 0}}
     return saved == _training_signature(config)
 
 

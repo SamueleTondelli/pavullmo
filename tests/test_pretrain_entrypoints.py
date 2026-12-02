@@ -88,23 +88,31 @@ class OverrideTests(unittest.TestCase):
 
     def test_all_presets_compose_with_expected_parameters_without_data_selectors(self):
         directory = ROOT / "src/pavullmo/configs"
-        architecture = {"10m": (8, 256, 4, 704), "20m": (8, 384, 6, 1024),
-                        "35m": (11, 448, 7, 1216), "50m": (16, 512, 8, 1344), "100m": (18, 640, 10, 1728)}
+        architecture = {"10m": (8, 256, 4, 0, 704), "20m": (8, 384, 6, 0, 1024),
+                        "35m": (11, 448, 7, 0, 1216), "50m": (16, 512, 8, 0, 1344),
+                        "100m": (18, 640, 10, 0, 1728), "300m": (18, 768, 6, 3, 6144)}
         self.assertFalse(list(directory.glob("*.sh")))
         for size, expected in architecture.items():
             config = PretrainingConfig.load(directory / f"{size}_config.toml", overrides={"name": "test"})
-            self.assertEqual((config.model.n_blocks, config.model.embed_dim, config.model.attn_heads, config.model.ffn_dim), expected)
+            self.assertEqual(
+                (config.model.n_blocks, config.model.embed_dim, config.model.attn_heads,
+                 config.model.num_kv_heads, config.model.ffn_dim),
+                expected,
+            )
+            self.assertFalse(config.model.canon_layers)
         for size, lr, adam_decay, muon_lr, muon_decay, beta2, decay in (
             ("10m", 0.0024, 0.05, 0.5, 0.05, 0.99, 0.4),
             ("20m", 0.0023, 0.1, 0.5, 0.1, 0.99, 0.4),
             ("35m", 0.00242, 0.05, 1.0, 0.0375, 0.99, 0.4),
             ("50m", 0.0021, 0.05, 1.0, 0.05, 0.9025, 0.2),
+            ("300m", 0.0015, 0.05, 1.0, 0.05, 0.95, 0.2),
         ):
             config = PretrainingConfig.load(directory / f"{size}_tuned_config.toml", overrides={"name": "test"})
             self.assertEqual(config.model.vocab_size, 16384)
             self.assertEqual(config.model.initialization, "gpt_scaled")
             self.assertTrue(config.model.qk_norm)
             self.assertTrue(config.model.split_qkv_projections)
+            self.assertFalse(config.model.canon_layers)
             self.assertEqual((config.optimizer.lr, config.optimizer.adamw.weight_decay,
                               config.optimizer.muon.lr_multiplier, config.optimizer.muon.weight_decay,
                               config.optimizer.adamw.beta2, config.optimizer.schedule.decay_fraction),

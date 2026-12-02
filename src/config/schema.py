@@ -17,6 +17,7 @@ class ModelConfig(Config):
     n_blocks: int = Field(default=12, gt=0)
     embed_dim: int = Field(default=512, gt=0)
     attn_heads: int = Field(default=8, gt=0)
+    num_kv_heads: int = Field(default=0, ge=0, description="Zero uses attn_heads (MHA).")
     ffn_dim: int = Field(default=1536, gt=0)
     seq_len: int = Field(default=1024, gt=0)
     dropout: float = Field(default=0.0, ge=0, le=1)
@@ -35,6 +36,8 @@ class ModelConfig(Config):
             raise ValueError("model.embed_dim must be divisible by model.attn_heads")
         if (self.embed_dim // self.attn_heads) % 2:
             raise ValueError("each attention head must have an even dimension for RoPE")
+        if self.num_kv_heads and self.attn_heads % self.num_kv_heads:
+            raise ValueError("model.num_kv_heads must divide model.attn_heads")
         return self
 
 
