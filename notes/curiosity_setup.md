@@ -5,8 +5,8 @@ Step-by-step copy-paste procedure for setting up `pavullmo` (branch `pretrain-sc
 ## Cluster Constraints Summary
 
 - **Login node (`slogin01`)**: SLURM commands and lightweight git/file ops only — **never** run `uv sync`, dataset downloads, container builds, or Python compute directly on `slogin01`.
-- **User `$HOME`**: **50 GB** NFS quota (private, purged at end of hackathon). Store `~/.secrets/hf_token`, `~/.config/pavullmo/curiosity.env`, `~/pavullmo`, and `~/pavullmo/.venv` (~5.5 GB).
-- **Team shared folder (`$HOME/cic-team05` → `/lustre/storage/storage/hackathon_teams/cic-team05`)**: **300 GB** Lustre quota (shared with `cic-team05`, purged at end of hackathon). Store raw Parquet shards, future tokenized `uint16` shards, runs, `pretrain_runs.csv`, and SLURM logs.
+- **User `$HOME`**: **50 GB** NFS quota (private, purged at end of hackathon). Store `~/.secrets/hf_token`, `~/.config/pavullmo/curiosity.env`, `~/logs/slurm/` (tiny SLURM stdout/stderr logs so `tail -f` works from `slogin01`), `~/pavullmo`, and `~/pavullmo/.venv` (~5.5 GB).
+- **Team shared folder (`$HOME/cic-team05` → `/lustre/storage/storage/hackathon_teams/cic-team05`)**: **300 GB** Lustre quota mounted **on compute nodes (`dgx*`) only**, not on `slogin01` (shared with `cic-team05`, purged at end of hackathon). Store raw Parquet shards, future tokenized `uint16` shards, runs, and `pretrain_runs.csv`.
 - **Compute scratch (`/raid/storage`)**: Fast local NVMe on `dgx*` nodes (ephemeral per job). All `scripts/curiosity/*.sbatch` jobs automatically keep `TMPDIR`, `UV_CACHE_DIR`, `HF_HOME`, `HF_XET_CACHE`, `TORCHINDUCTOR_CACHE_DIR`, and `TRITON_CACHE_DIR` here and clean up on exit.
 - **SLURM flags**: `--account=cic-hackathon`, `--partition=cineca`, `--qos=cic-team05`. CPU-only jobs (no `--gres`) work on `cineca` for dataset downloads.
 
@@ -15,37 +15,42 @@ Step-by-step copy-paste procedure for setting up `pavullmo` (branch `pretrain-sc
 > [!NOTE]
 > `.gitignore` in `pavullmo` ignores `scripts`. On your local machine before pushing `pretrain-scaling` to GitHub, stage the Curiosity SLURM scripts with `git add -f scripts/curiosity/` so they are included when cloning on `slogin01`.
 
-## Phase 1 — Verify Team Storage, Clone `pavullmo`, and Initialize Directories
+## Phase 1 — Clone `pavullmo`, Configure `curiosity.env`, and Initialize Directories
 
-Run on `slogin01`:
+Run on `slogin01` (note: `/lustre` is mounted on compute nodes only, so team subdirectories are created via `srun`):
 
 ```bash
-# 1. Verify team Lustre mount and resolve its canonical path
-CURIOSITY_TEAM_DIR="$(readlink -f "$HOME/cic-team05")"
-echo "CURIOSITY_TEAM_DIR=$CURIOSITY_TEAM_DIR"
-ls -la "$CURIOSITY_TEAM_DIR/"
-df -h "$HOME" "$CURIOSITY_TEAM_DIR"
-
-# 2. Clone pavullmo (branch: pretrain-scaling) into $HOME/pavullmo
+# 1. Clone pavullmo (branch: pretrain-scaling) into $HOME/pavullmo
 cd "$HOME"
 git clone -b pretrain-scaling https://github.com/SamueleTondelli/pavullmo.git "$HOME/pavullmo"
 cd "$HOME/pavullmo"
 git status -sb
 
-# 3. Persist cluster config outside the repo
-mkdir -p "$HOME/.config/pavullmo"
-cat > "$HOME/.config/pavullmo/curiosity.env" <<EOF
-CURIOSITY_TEAM_DIR=$CURIOSITY_TEAM_DIR
+# 2. Persist cluster config outside the repo & create local SLURM log dir
+mkdir -p "$HOME/.config/pavullmo" "$HOME/logs/slurm"
+cat > "$HOME/.config/pavullmo/curiosity.env" <<'EOF'
+CURIOSITY_TEAM_DIR=/lustre/storage/storage/hackathon_teams/cic-team05
 EOF
 chmod 600 "$HOME/.config/pavullmo/curiosity.env"
+```
 
-# 4. Create shared team subdirectories (group-writable for cic-team05)
-mkdir -p \
-  "$CURIOSITY_TEAM_DIR/datasets/raw" \
-  "$CURIOSITY_TEAM_DIR/datasets/tokens" \
-  "$CURIOSITY_TEAM_DIR/runs" \
-  "$CURIOSITY_TEAM_DIR/results" \
-  "$CURIOSITY_TEAM_DIR/logs/slurm"
+Verify and initialize the team Lustre subdirectories on a compute node (once `cic-team05` Lustre traversal permissions are active):
+
+```bash
+srun -A cic-hackathon -p cineca --qos=cic-team05 -N 1 -n 1 --cpus-per-task=2 --time=00:02:00 \
+  bash -c '
+    source "$HOME/.config/pavullmo/curiosity.env"
+    if [[ -n "${CURIOSITY_TEAM_DIR:-}" && -d "$CURIOSITY_TEAM_DIR" && -w "$CURIOSITY_TEAM_DIR" ]]; then
+      mkdir -p \
+        "$CURIOSITY_TEAM_DIR/datasets/raw" \
+        "$CURIOSITY_TEAM_DIR/datasets/tokens" \
+        "$CURIOSITY_TEAM_DIR/runs" \
+        "$CURIOSITY_TEAM_DIR/results"
+      ls -la "$CURIOSITY_TEAM_DIR"
+    else
+      echo "Team Lustre dir not yet writable: ${CURIOSITY_TEAM_DIR:-unset} (you can still proceed with Phases 2, 3, 4, and 7)"
+    fi
+  '
 ```
 
 ---
@@ -76,19 +81,21 @@ ls -ld "$HOME/.secrets" "$HOME/.secrets/hf_token"
 
 ## Phase 3 — Build `.venv` and Verify B300 (`sm_103`) Stack via SLURM
 
+*(Works immediately even if team Lustre permissions are still pending.)*
+
 Submit the 1-GPU setup & verification job from `~/pavullmo`:
 
 ```bash
 cd "$HOME/pavullmo"
-source "$HOME/.config/pavullmo/curiosity.env"
-sbatch -o "$CURIOSITY_TEAM_DIR/logs/slurm/setup-%j.out" scripts/curiosity/setup_env.sbatch
+mkdir -p "$HOME/logs/slurm"
+sbatch -o "$HOME/logs/slurm/setup-%j.out" scripts/curiosity/setup_env.sbatch
 squeue --me
 ```
 
 Watch the log once running (replace `<JOBID>`):
 
 ```bash
-tail -f "$CURIOSITY_TEAM_DIR/logs/slurm/setup-<JOBID>.out"
+tail -f "$HOME/logs/slurm/setup-<JOBID>.out"
 ```
 
 Verify in the completed log:
@@ -115,6 +122,8 @@ srun -A cic-hackathon -p cineca --qos=cic-team05 --gres=gpu:b300:1 --cpus-per-ta
 
 ## Phase 4 — Dry-Run Inspect `TorteLLM/fw2-hq-filtered` (Metadata Only)
 
+*(Works immediately even if team Lustre permissions are still pending.)*
+
 Run a short CPU-only `srun` to resolve the commit SHA, check whether all 6 chunks are finalized, and inspect exact GB vs the 300 GB team quota (writes nothing to `$CURIOSITY_TEAM_DIR`):
 
 ```bash
@@ -129,35 +138,42 @@ Check `finalized`, `chunks`, `remaining_download_gb`, and `fits_max_total_gb` in
 
 ## Phase 5 — 1-Shard Smoke Download
 
+*(Requires writable `$CURIOSITY_TEAM_DIR` on compute nodes.)*
+
 Download 1 Parquet shard + manifests (`LIMIT_FILES=1`) to confirm end-to-end authentication, triple verification, atomic `.download_state.json`, and zero `$HOME/.cache` growth:
 
 ```bash
 cd "$HOME/pavullmo"
 srun -A cic-hackathon -p cineca --qos=cic-team05 -N 1 -n 1 --cpus-per-task=4 --time=00:10:00 \
-  env LIMIT_FILES=1 bash scripts/curiosity/download_fw2hq.sbatch
-
-ls -lh "$HOME/cic-team05/datasets/raw/fw2-hq-filtered/data/"
-ls -la "$HOME/.cache" "$HOME/cic-team05/datasets/raw/fw2-hq-filtered/"
+  bash -c '
+    LIMIT_FILES=1 bash scripts/curiosity/download_fw2hq.sbatch
+    source "$HOME/.config/pavullmo/curiosity.env"
+    ls -lh "$CURIOSITY_TEAM_DIR/datasets/raw/fw2-hq-filtered/data/"
+    ls -la "$CURIOSITY_TEAM_DIR/datasets/raw/fw2-hq-filtered/"
+  '
+ls -la "$HOME/.cache"
 ```
 
 ---
 
 ## Phase 6 — Full Resumable Download & Offline Integrity Audit
 
+*(Requires writable `$CURIOSITY_TEAM_DIR` on compute nodes.)*
+
 Submit the CPU-only SLURM download job (default `--max-total-gb 140 --min-free-gb 20 --workers 2`):
 
 ```bash
 cd "$HOME/pavullmo"
-source "$HOME/.config/pavullmo/curiosity.env"
-sbatch -o "$CURIOSITY_TEAM_DIR/logs/slurm/download-%j.out" scripts/curiosity/download_fw2hq.sbatch
+mkdir -p "$HOME/logs/slurm"
+sbatch -o "$HOME/logs/slurm/download-%j.out" scripts/curiosity/download_fw2hq.sbatch
 squeue --me
 ```
 
 Optional overrides when submitting:
 - Require finalized top-level `manifest.json` before downloading:
-  `sbatch --export=ALL,REQUIRE_FINALIZED=1 -o "$CURIOSITY_TEAM_DIR/logs/slurm/download-%j.out" scripts/curiosity/download_fw2hq.sbatch`
+  `sbatch --export=ALL,REQUIRE_FINALIZED=1 -o "$HOME/logs/slurm/download-%j.out" scripts/curiosity/download_fw2hq.sbatch`
 - Download specific chunks only (e.g., if chunking under tight disk headroom):
-  `sbatch --export=ALL,CHUNKS=1,2 -o "$CURIOSITY_TEAM_DIR/logs/slurm/download-%j.out" scripts/curiosity/download_fw2hq.sbatch`
+  `sbatch --export=ALL,CHUNKS=1,2 -o "$HOME/logs/slurm/download-%j.out" scripts/curiosity/download_fw2hq.sbatch`
 
 If the job hits the 4-hour walltime or new chunks finish uploading on Hugging Face, resubmit the exact same `sbatch` command — verified shards recorded in `.download_state.json` are skipped automatically.
 
@@ -175,12 +191,14 @@ srun -A cic-hackathon -p cineca --qos=cic-team05 -N 1 -n 1 --cpus-per-task=4 --t
 
 ## Phase 7 — 8× B300 DDP Sanity Check & Quota Hygiene
 
+*(Works immediately even if team Lustre permissions are still pending.)*
+
 Verify 8-GPU NCCL `ProcessGroup` and BF16 `all_reduce` across all 8 B300s on a node:
 
 ```bash
 cd "$HOME/pavullmo"
-source "$HOME/.config/pavullmo/curiosity.env"
-sbatch -o "$CURIOSITY_TEAM_DIR/logs/slurm/ddp-test-%j.out" scripts/curiosity/test_ddp_b300.sbatch
+mkdir -p "$HOME/logs/slurm"
+sbatch -o "$HOME/logs/slurm/ddp-test-%j.out" scripts/curiosity/test_ddp_b300.sbatch
 ```
 
 ### Quota & Hackathon Cleanup Reminders

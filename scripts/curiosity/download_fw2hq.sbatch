@@ -9,8 +9,8 @@
 #SBATCH --time=04:00:00
 #SBATCH --output=slurm-download-%j.out
 
-# Submit from ~/pavullmo (CPU-only job; no GPU reserved):
-#   sbatch -o "$CURIOSITY_TEAM_DIR/logs/slurm/download-%j.out" scripts/curiosity/download_fw2hq.sbatch
+# Submit from ~/pavullmo (CPU-only job; no GPU reserved) with logs in $HOME/logs/slurm:
+#   mkdir -p "$HOME/logs/slurm" && sbatch -o "$HOME/logs/slurm/download-%j.out" scripts/curiosity/download_fw2hq.sbatch
 #
 # Optional overrides via --export=ALL,...:
 #   CHUNKS=1,2 LIMIT_FILES=1 REQUIRE_FINALIZED=1 MAX_TOTAL_GB=140 WORKERS=2 DRY_RUN=1 VERIFY_ONLY=1
@@ -34,7 +34,15 @@ export REPO_DIR
 # shellcheck disable=SC1091
 source "$REPO_DIR/scripts/curiosity/common.sh"
 require_compute_node
-resolve_team_dir
+
+DRY_RUN="${DRY_RUN:-0}"
+VERIFY_ONLY="${VERIFY_ONLY:-0}"
+
+if [[ "$DRY_RUN" == "1" || -n "${OUTPUT_DIR:-}" ]]; then
+    resolve_team_dir_optional
+else
+    resolve_team_dir
+fi
 setup_job_scratch
 
 # Keep downloaded files on team Lustre group-readable/writable by cic-team05,
@@ -48,15 +56,19 @@ if [[ ! -x "$PYTHON_BIN" ]]; then
 fi
 
 HF_REPO_ID="${HF_REPO_ID:-TorteLLM/fw2-hq-filtered}"
-OUTPUT_DIR="${OUTPUT_DIR:-$CURIOSITY_TEAM_DIR/datasets/raw/fw2-hq-filtered}"
+if [[ -z "${OUTPUT_DIR:-}" ]]; then
+    if [[ -n "${CURIOSITY_TEAM_DIR:-}" ]]; then
+        OUTPUT_DIR="$CURIOSITY_TEAM_DIR/datasets/raw/fw2-hq-filtered"
+    elif [[ "$DRY_RUN" == "1" ]]; then
+        OUTPUT_DIR="$JOB_SCRATCH/dry-run-preview"
+    fi
+fi
 HF_REVISION="${HF_REVISION:-main}"
 HF_TOKEN_FILE="${HF_TOKEN_FILE:-$HOME/.secrets/hf_token}"
 WORKERS="${WORKERS:-2}"
 MAX_TOTAL_GB="${MAX_TOTAL_GB:-140}"
 MIN_FREE_GB="${MIN_FREE_GB:-20}"
 REQUIRE_FINALIZED="${REQUIRE_FINALIZED:-0}"
-DRY_RUN="${DRY_RUN:-0}"
-VERIFY_ONLY="${VERIFY_ONLY:-0}"
 
 if [[ "$VERIFY_ONLY" != "1" ]]; then
     ensure_hf_token_file
@@ -109,7 +121,7 @@ elif [[ $status -ne 0 ]]; then
 fi
 
 echo "=== FINAL STORAGE SUMMARY ==="
-if [[ -d "$OUTPUT_DIR" ]]; then
+if [[ "$DRY_RUN" != "1" && -d "$OUTPUT_DIR" ]]; then
     du -sh "$OUTPUT_DIR"
 fi
 du -sh "$HOME"

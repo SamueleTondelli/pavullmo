@@ -10,8 +10,8 @@
 #SBATCH --time=00:30:00
 #SBATCH --output=slurm-setup-%j.out
 
-# Submit from ~/pavullmo with shared logging:
-#   sbatch -o "$CURIOSITY_TEAM_DIR/logs/slurm/setup-%j.out" scripts/curiosity/setup_env.sbatch
+# Submit from ~/pavullmo with logs in $HOME/logs/slurm:
+#   mkdir -p "$HOME/logs/slurm" && sbatch -o "$HOME/logs/slurm/setup-%j.out" scripts/curiosity/setup_env.sbatch
 
 set -euo pipefail
 
@@ -32,7 +32,7 @@ export REPO_DIR
 # shellcheck disable=SC1091
 source "$REPO_DIR/scripts/curiosity/common.sh"
 require_compute_node
-resolve_team_dir
+resolve_team_dir_optional
 load_curiosity_modules
 setup_job_scratch
 
@@ -47,7 +47,11 @@ nvidia-smi -L
 if command -v nvcc >/dev/null 2>&1; then
     nvcc --version | tail -n 2
 fi
-df -h "$HOME" "$CURIOSITY_TEAM_DIR" "$JOB_SCRATCH"
+if [[ -n "${CURIOSITY_TEAM_DIR:-}" ]]; then
+    df -h "$HOME" "$CURIOSITY_TEAM_DIR" "$JOB_SCRATCH"
+else
+    df -h "$HOME" "$JOB_SCRATCH"
+fi
 
 echo "=== UV SYNC (LOCKED PYTHON 3.12) ==="
 uv sync --frozen --python 3.12

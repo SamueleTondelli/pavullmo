@@ -10,8 +10,8 @@
 #SBATCH --time=00:10:00
 #SBATCH --output=slurm-ddp-test-%j.out
 
-# Submit from ~/pavullmo:
-#   sbatch -o "$CURIOSITY_TEAM_DIR/logs/slurm/ddp-test-%j.out" scripts/curiosity/test_ddp_b300.sbatch
+# Submit from ~/pavullmo with logs in $HOME/logs/slurm:
+#   mkdir -p "$HOME/logs/slurm" && sbatch -o "$HOME/logs/slurm/ddp-test-%j.out" scripts/curiosity/test_ddp_b300.sbatch
 
 set -euo pipefail
 
@@ -32,7 +32,7 @@ export REPO_DIR
 # shellcheck disable=SC1091
 source "$REPO_DIR/scripts/curiosity/common.sh"
 require_compute_node
-resolve_team_dir
+resolve_team_dir_optional
 setup_job_scratch
 
 cd "$REPO_DIR"

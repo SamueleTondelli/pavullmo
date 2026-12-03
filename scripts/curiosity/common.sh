@@ -41,19 +41,35 @@ require_compute_node() {
 }
 
 resolve_team_dir() {
-    if [[ -z "${CURIOSITY_TEAM_DIR:-}" && -d "$HOME/cic-team05" ]]; then
-        CURIOSITY_TEAM_DIR="$(readlink -f "$HOME/cic-team05")"
+    local candidate="${CURIOSITY_TEAM_DIR:-}"
+    if [[ -z "$candidate" && ( -d "$HOME/cic-team05" || -L "$HOME/cic-team05" ) ]]; then
+        candidate="$(readlink -e "$HOME/cic-team05" 2>/dev/null || true)"
     fi
-    if [[ -z "${CURIOSITY_TEAM_DIR:-}" ]]; then
-        echo "ERROR: CURIOSITY_TEAM_DIR is unset and $HOME/cic-team05 was not found." >&2
+    if [[ -z "$candidate" ]]; then
+        echo "ERROR: CURIOSITY_TEAM_DIR is unset and $HOME/cic-team05 could not be resolved." >&2
+        echo "Note: /lustre is mounted on compute nodes only, and hackathon_teams requires cluster permissions." >&2
         echo "Set CURIOSITY_TEAM_DIR in $HOME/.config/pavullmo/curiosity.env" >&2
         return 1
     fi
-    if [[ ! -d "$CURIOSITY_TEAM_DIR" || ! -w "$CURIOSITY_TEAM_DIR" ]]; then
-        echo "ERROR: Team directory is missing or not writable: $CURIOSITY_TEAM_DIR" >&2
+    if [[ ! -d "$candidate" || ! -w "$candidate" ]]; then
+        echo "ERROR: Team directory is missing or not writable: $candidate" >&2
         return 1
     fi
-    export CURIOSITY_TEAM_DIR
+    export CURIOSITY_TEAM_DIR="$candidate"
+}
+
+resolve_team_dir_optional() {
+    local candidate="${CURIOSITY_TEAM_DIR:-}"
+    if [[ -z "$candidate" && ( -d "$HOME/cic-team05" || -L "$HOME/cic-team05" ) ]]; then
+        candidate="$(readlink -e "$HOME/cic-team05" 2>/dev/null || true)"
+    fi
+    if [[ -n "$candidate" && -d "$candidate" && -w "$candidate" ]]; then
+        export CURIOSITY_TEAM_DIR="$candidate"
+        return 0
+    fi
+    echo "[warn] Team shared directory is currently unavailable or not writable (${candidate:-unset}); continuing without team Lustre." >&2
+    export CURIOSITY_TEAM_DIR=""
+    return 0
 }
 
 cleanup_job_scratch() {
