@@ -1,4 +1,4 @@
-"""Single-GPU pretraining and complete state restoration."""
+"""Single-GPU and single-node DDP pretraining with complete state restoration."""
 
 from __future__ import annotations
 
@@ -88,32 +88,54 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
         self.config = PretrainingConfig.model_validate(
             config.to_dict(), context={"warn_unknown_config": False},
         )
-        # Loader setup logs before the common component constructor can run:
-        # this trainer must inspect its data to compute the optimizer horizon.
-        configure_logging(self.config.logging)
-        self.dataset_dir = Path(self.config.runtime.dataset_dir).expanduser().resolve()
-        self.runs_csv = Path(self.config.runtime.runs_csv).expanduser().resolve()
-        self.train_loader = TrainDataLoader(self.dataset_dir / self.config.train_dataset.path, self.config)
-        self.validation_loader = ValidationDataLoader(self.dataset_dir / self.config.validation_dataset.path, self.config)
-        for loader in (self.train_loader, self.validation_loader):
-            vocabulary = loader.dataset.metadata.get("tokenizer", {}).get("vocab_size")
-            if vocabulary != self.config.model.vocab_size:
-                raise ValueError("dataset tokenizer vocabulary must match model.vocab_size")
-        train_tokenizer = self.train_loader.dataset.metadata["tokenizer"].get("sha256")
-        validation_tokenizer = self.validation_loader.dataset.metadata["tokenizer"].get("sha256")
-        if train_tokenizer != validation_tokenizer:
-            raise ValueError("training and validation artifacts must use the same tokenizer")
-        self.dataset_identities = {
-            "train": _dataset_identity(self.train_loader.dataset),
-            "validation": _dataset_identity(self.validation_loader.dataset),
-        }
+        # Initialize distributed context before loaders so epoch sharding and
+        # the computed optimizer horizon agree across ranks.
+        distributed = self._create_distributed(self.config.distributed)
+        try:
+            configure_logging(
+                self.config.logging,
+                rank=distributed.rank,
+                world_size=distributed.world_size,
+            )
+            self.dataset_dir = Path(self.config.runtime.dataset_dir).expanduser().resolve()
+            self.runs_csv = Path(self.config.runtime.runs_csv).expanduser().resolve()
+            self.train_loader = TrainDataLoader(
+                self.dataset_dir / self.config.train_dataset.path,
+                self.config,
+                rank=distributed.rank,
+                world_size=distributed.world_size,
+            )
+            self.validation_loader = ValidationDataLoader(
+                self.dataset_dir / self.config.validation_dataset.path,
+                self.config,
+                rank=distributed.rank,
+                world_size=distributed.world_size,
+            )
+            for loader in (self.train_loader, self.validation_loader):
+                vocabulary = loader.dataset.metadata.get("tokenizer", {}).get("vocab_size")
+                if vocabulary != self.config.model.vocab_size:
+                    raise ValueError("dataset tokenizer vocabulary must match model.vocab_size")
+            train_tokenizer = self.train_loader.dataset.metadata["tokenizer"].get("sha256")
+            validation_tokenizer = self.validation_loader.dataset.metadata["tokenizer"].get("sha256")
+            if train_tokenizer != validation_tokenizer:
+                raise ValueError("training and validation artifacts must use the same tokenizer")
+            self.dataset_identities = {
+                "train": _dataset_identity(self.train_loader.dataset),
+                "validation": _dataset_identity(self.validation_loader.dataset),
+            }
 
-        self.optimizer_steps_per_epoch = len(self.train_loader) // self.config.training.grad_accum_steps
-        available = self.optimizer_steps_per_epoch * self.config.training.epochs
-        self.total_steps = min(available, self.config.training.max_steps) if self.config.training.max_steps else available
-        super().__init__(
-            self.config, total_steps=self.total_steps, seed=self.config.training.seed,
-        )
+            self.optimizer_steps_per_epoch = len(self.train_loader) // self.config.training.grad_accum_steps
+            available = self.optimizer_steps_per_epoch * self.config.training.epochs
+            self.total_steps = min(available, self.config.training.max_steps) if self.config.training.max_steps else available
+            super().__init__(
+                self.config,
+                total_steps=self.total_steps,
+                seed=self.config.training.seed,
+                distributed=distributed,
+            )
+        except BaseException:
+            distributed.destroy()
+            raise
         self.global_step = 0
         self.epoch = 0
         self.next_batch = 0
@@ -217,10 +239,11 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
         z_loss = (logits.float().logsumexp(dim=-1).square().mean()
                   if training.z_loss_coefficient else loss.new_zeros(()))
         objective = loss + training.z_loss_coefficient * z_loss
-        if not torch.isfinite(objective).item():
+        is_finite = bool(torch.isfinite(objective).item())
+        if not is_finite and not self.distributed.enabled:
             raise FloatingPointError(f"non-finite training objective at step {self.global_step + 1}")
         metrics.update(loss=loss.detach().item(), objective=objective.detach().item(),
-                       z_loss=z_loss.detach().item())
+                       z_loss=z_loss.detach().item(), nonfinite=0.0 if is_finite else 1.0)
         return objective / training.grad_accum_steps
 
     def _update(self, iterator) -> dict[str, float]:
@@ -229,30 +252,46 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
         self.model.zero_grad(set_to_none=True)
         training = self.config.training
         loss_sum = objective_sum = z_loss_sum = 0.0
+        nonfinite = 0.0
         tokens = 0
         for microbatch in range(training.grad_accum_steps):
             inputs, targets = next(iterator)
             inputs = inputs.to(self.device, non_blocking=True)
             targets = targets.to(self.device, non_blocking=True)
-            loss_metrics = {}
+            loss_metrics: dict[str, float] = {}
             self.forward_backward(
                 inputs, self.compute_loss,
                 loss_kwargs={"targets": targets, "metrics": loss_metrics},
+                sync_gradients=microbatch == training.grad_accum_steps - 1,
             )
             loss_sum += loss_metrics["loss"]
             objective_sum += loss_metrics["objective"]
             z_loss_sum += loss_metrics["z_loss"]
+            nonfinite += loss_metrics.get("nonfinite", 0.0)
             tokens += targets.numel()
-            if self.config.runtime.compile_model and microbatch == 0:
+            if self.config.runtime.compile_model and microbatch == 0 and not self.distributed.enabled:
                 # Compiled backward can return gradients backed by CUDA-graph
                 # storage. Own the accumulation buffers before the next replay.
                 for parameter in self.model.parameters():
                     if parameter.grad is not None:
                         parameter.grad = parameter.grad.clone()
 
+        if self.distributed.enabled:
+            reduced = self.distributed.all_reduce_sum(torch.tensor(
+                [loss_sum, objective_sum, z_loss_sum, float(tokens), nonfinite],
+                dtype=torch.float64, device=self.device,
+            ))
+            loss_sum = reduced[0].item() / self.distributed.world_size
+            objective_sum = reduced[1].item() / self.distributed.world_size
+            z_loss_sum = reduced[2].item() / self.distributed.world_size
+            tokens = int(round(reduced[3].item()))
+            if reduced[4].item() > 0.0:
+                raise FloatingPointError(f"non-finite training objective at step {self.global_step + 1}")
+
         next_step = self.global_step + 1
-        metrics = self._diagnostics() if (next_step == 1 or next_step == self.total_steps
-                  or next_step % self.config.logging.diagnostics_interval == 0) else {}
+        metrics = self._diagnostics() if (self.distributed.is_main and (
+                  next_step == 1 or next_step == self.total_steps
+                  or next_step % self.config.logging.diagnostics_interval == 0)) else {}
         gradient_norm = torch.nn.utils.clip_grad_norm_(
             self.model.parameters(), training.max_grad_norm, error_if_nonfinite=True,
         ).item()
@@ -296,20 +335,30 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
         self.model.eval()
         loss_sum = 0.0
         tokens = 0
+        steps = self.config.evaluation.steps
+        rank, world_size = self.distributed.rank, self.distributed.world_size
+        rank_steps = (steps - rank + world_size - 1) // world_size if rank < steps else 0
         try:
-            iterator = self._iterator(self.validation_loader)
-            for inputs, targets in islice(iterator, self.config.evaluation.steps):
-                inputs = inputs.to(self.device, non_blocking=True)
-                targets = targets.to(self.device, non_blocking=True)
-                # Eager evaluation handles the partial final batch without a
-                # second compiled graph or disturbing training CUDA graphs.
-                with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.device.type == "cuda"):
-                    logits = self.model(inputs)
-                    loss = F.cross_entropy(logits.flatten(0, 1), targets.flatten(), reduction="sum")
-                loss_sum += loss.item()
-                tokens += targets.numel()
+            if rank_steps:
+                iterator = self._iterator(self.validation_loader)
+                for inputs, targets in islice(iterator, rank_steps):
+                    inputs = inputs.to(self.device, non_blocking=True)
+                    targets = targets.to(self.device, non_blocking=True)
+                    # Eager evaluation handles the partial final batch without a
+                    # second compiled graph or disturbing training CUDA graphs.
+                    with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.device.type == "cuda"):
+                        logits = self.model(inputs)
+                        loss = F.cross_entropy(logits.flatten(0, 1), targets.flatten(), reduction="sum")
+                    loss_sum += loss.item()
+                    tokens += targets.numel()
         finally:
             self.model.train(was_training)
+        if self.distributed.enabled:
+            reduced = self.distributed.all_reduce_sum(
+                torch.tensor([loss_sum, float(tokens)], dtype=torch.float64, device=self.device)
+            )
+            loss_sum = reduced[0].item()
+            tokens = int(round(reduced[1].item()))
         if not tokens:
             raise RuntimeError("validation loader did not produce any tokens")
         value = loss_sum / tokens
@@ -382,8 +431,16 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
             window_step = self.global_step
             window_tokens = self.tokens_seen
 
+        def sync_stop_requested() -> None:
+            if self.distributed.enabled:
+                flag = self.distributed.all_reduce_max(
+                    torch.tensor([int(self._stop_requested)], dtype=torch.int32, device=self.device)
+                )
+                self._stop_requested = bool(flag.item())
+
         try:
             with self._stop_signals():
+                sync_stop_requested()
                 if (self.device.type == "cuda" and self.global_step < self.total_steps
                         and not self._stop_requested):
                     # Exclude component setup or checkpoint restoration from timing.
@@ -403,6 +460,7 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
                     logger.info("step={}/{} train_loss={:.6f} gradient_norm={:.6f} lr={:.6g}",
                                 self.global_step, self.total_steps, self.train_loss,
                                 metrics["train/gradient_norm"], metrics["train/learning_rate"])
+                    sync_stop_requested()
                     validate = (self.global_step % self.config.evaluation.interval_steps == 0
                                 or self.global_step == self.total_steps)
                     interval = self.config.checkpoint.interval_steps
@@ -420,7 +478,9 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
                     if self.validation_loss is None or self.last_validation_step != self.global_step:
                         self.validate()
                     path = self.save_checkpoint()
-                    self._append_result(path)
+                    if self.distributed.is_main:
+                        self._append_result(path)
+                    self.distributed.barrier()
                     logger.success("Completed '{}' after {} optimizer steps", self.config.name, self.global_step)
                 else:
                     self.save_checkpoint()
@@ -433,9 +493,58 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
             self._stop_requested = False
             self.writer.flush()
 
+    def _local_rng_state(self) -> dict[str, Any]:
+        if self.device.type == "cuda":
+            cuda_rng = (
+                [torch.cuda.get_rng_state(self.device)]
+                if self.distributed.enabled
+                else torch.cuda.get_rng_state_all()
+            )
+        else:
+            cuda_rng = []
+        return {
+            "python": random.getstate(),
+            "torch": torch.get_rng_state(),
+            "cuda": cuda_rng,
+            "train_loader": self.train_loader.generator.get_state(),
+            "validation_loader": self.validation_loader.generator.get_state(),
+            "epoch_iterator": self._epoch_loader_rng,
+        }
+
+    @staticmethod
+    def _validate_rng_entry(entry: Any, next_batch: int, expected_cuda: int) -> None:
+        if not isinstance(entry, dict) or not {"python", "torch", "cuda", "train_loader", "validation_loader"} <= entry.keys():
+            raise ValueError("checkpoint RNG state is incomplete")
+        probe = random.Random(0)
+        probe.setstate(entry["python"])
+        for name in ("torch", "train_loader", "validation_loader"):
+            torch.Generator().set_state(entry[name])
+        if entry.get("epoch_iterator") is not None:
+            torch.Generator().set_state(entry["epoch_iterator"])
+            if next_batch == 0:
+                raise ValueError("checkpoint iterator state must belong to an in-progress epoch")
+        if not isinstance(entry["cuda"], list) or len(entry["cuda"]) != expected_cuda:
+            raise ValueError("checkpoint CUDA RNG device count differs")
+        for value in entry["cuda"]:
+            if not isinstance(value, torch.Tensor) or value.dtype != torch.uint8 or value.ndim != 1:
+                raise ValueError("checkpoint CUDA RNG state is invalid")
+
     def state_dict(self) -> dict[str, Any]:
         """Capture only state, never Python instances or a compiled model."""
         self._assert_update_boundary()
+        local_rng = self._local_rng_state()
+        rng_state: dict[str, Any] = (
+            {"ranks": self.distributed.all_gather_object(local_rng)}
+            if self.distributed.enabled
+            else local_rng
+        )
+        execution: dict[str, Any] = {
+            "device_type": self.device.type,
+            "torch_version": str(torch.__version__),
+        }
+        if self.distributed.enabled:
+            execution["strategy"] = self.distributed.strategy
+            execution["world_size"] = self.distributed.world_size
         return {
             "model": self.model.state_dict(),
             "model_training": self.model.training,
@@ -444,7 +553,7 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
             "optimizer_parameter_names": optimizer_parameter_names(self.model, self.optimizer.optimizers),
             "training_signature": _training_signature(self.config),
             "dataset_identities": dict(self.dataset_identities),
-            "execution": {"device_type": self.device.type, "torch_version": str(torch.__version__)},
+            "execution": execution,
             "progress": {
                 "global_step": self.global_step, "epoch": self.epoch, "next_batch": self.next_batch,
                 "tokens_seen": self.tokens_seen, "clipped_steps": self.clipped_steps,
@@ -453,13 +562,7 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
                 "last_validation_step": self.last_validation_step,
                 "total_steps": self.total_steps, "optimizer_steps_per_epoch": self.optimizer_steps_per_epoch,
             },
-            "rng": {
-                "python": random.getstate(), "torch": torch.get_rng_state(),
-                "cuda": torch.cuda.get_rng_state_all() if self.device.type == "cuda" else [],
-                "train_loader": self.train_loader.generator.get_state(),
-                "validation_loader": self.validation_loader.generator.get_state(),
-                "epoch_iterator": self._epoch_loader_rng,
-            },
+            "rng": rng_state,
         }
 
     def _validate_state(self, state: dict[str, Any]) -> None:
@@ -473,9 +576,22 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
             raise ValueError("resume training settings differ from the checkpoint")
         if state["dataset_identities"] != self.dataset_identities:
             raise ValueError("resume dataset identities differ from the checkpoint")
-        execution = {"device_type": self.device.type, "torch_version": str(torch.__version__)}
-        if state["execution"] != execution:
-            raise ValueError("resume requires the same device type and PyTorch version")
+        saved_execution = state["execution"]
+        if not isinstance(saved_execution, dict):
+            raise ValueError("checkpoint execution metadata is invalid")
+        normalized_execution = {
+            **saved_execution,
+            "strategy": saved_execution.get("strategy", "none"),
+            "world_size": saved_execution.get("world_size", 1),
+        }
+        expected_execution = {
+            "device_type": self.device.type,
+            "torch_version": str(torch.__version__),
+            "strategy": self.distributed.strategy,
+            "world_size": self.distributed.world_size,
+        }
+        if normalized_execution != expected_execution:
+            raise ValueError("resume requires the same device type, PyTorch version and distributed topology")
         expected_names = optimizer_parameter_names(self.model, self.optimizer.optimizers)
         if state["optimizer_parameter_names"] != expected_names:
             raise ValueError("resume optimizer parameter assignments differ from the checkpoint")
@@ -519,14 +635,15 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
             raise ValueError("checkpoint training duration differs")
         if progress["global_step"] > self.total_steps or progress["epoch"] > self.config.training.epochs:
             raise ValueError("checkpoint progress exceeds the training duration")
-        if progress["next_batch"] > len(self.train_loader.dataset) // self.config.training.batch_size:
+        world_size = self.distributed.world_size
+        if progress["next_batch"] > len(self.train_loader.dataset) // (self.config.training.batch_size * world_size):
             raise ValueError("checkpoint data cursor exceeds the epoch")
         accumulation = self.config.training.grad_accum_steps
         if (progress["next_batch"] % accumulation
                 or progress["next_batch"] >= self.optimizer_steps_per_epoch * accumulation
                 or progress["global_step"] != progress["epoch"] * self.optimizer_steps_per_epoch + progress["next_batch"] // accumulation
                 or progress["clipped_steps"] > progress["global_step"]
-                or progress["tokens_seen"] != progress["global_step"] * self.config.training.batch_size * self.config.model.seq_len * accumulation):
+                or progress["tokens_seen"] != progress["global_step"] * self.config.training.batch_size * world_size * self.config.model.seq_len * accumulation):
             raise ValueError("checkpoint progress does not describe a completed update")
         if any(saved["last_epoch"] != progress["global_step"] for saved in state["schedulers"].values()):
             raise ValueError("checkpoint schedulers do not match the completed step")
@@ -540,22 +657,15 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
         if progress["global_step"] and progress["train_loss"] is None:
             raise ValueError("checkpoint is missing the completed update's loss")
         rng = state["rng"]
-        if not isinstance(rng, dict) or not {"python", "torch", "cuda", "train_loader", "validation_loader"} <= rng.keys():
-            raise ValueError("checkpoint RNG state is incomplete")
-        probe = random.Random(0)
-        probe.setstate(rng["python"])
-        for name in ("torch", "train_loader", "validation_loader"):
-            torch.Generator().set_state(rng[name])
-        if rng.get("epoch_iterator") is not None:
-            torch.Generator().set_state(rng["epoch_iterator"])
-            if progress["next_batch"] == 0:
-                raise ValueError("checkpoint iterator state must belong to an in-progress epoch")
-        expected_cuda = torch.cuda.device_count() if self.device.type == "cuda" else 0
-        if len(rng["cuda"]) != expected_cuda:
-            raise ValueError("checkpoint CUDA RNG device count differs")
-        for value in rng["cuda"]:
-            if not isinstance(value, torch.Tensor) or value.dtype != torch.uint8 or value.ndim != 1:
-                raise ValueError("checkpoint CUDA RNG state is invalid")
+        if self.distributed.enabled:
+            if not isinstance(rng, dict) or not isinstance(rng.get("ranks"), list) or len(rng["ranks"]) != world_size:
+                raise ValueError("checkpoint distributed RNG state is incomplete")
+            expected_cuda = 1 if self.device.type == "cuda" else 0
+            for entry in rng["ranks"]:
+                self._validate_rng_entry(entry, progress["next_batch"], expected_cuda)
+        else:
+            expected_cuda = torch.cuda.device_count() if self.device.type == "cuda" else 0
+            self._validate_rng_entry(rng, progress["next_batch"], expected_cuda)
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
         """Restore a run's trajectory, after constructing its configured objects."""
@@ -572,27 +682,49 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
                      "train_loss", "validation_loss", "best_validation_loss"):
             setattr(self, name, state["progress"][name])
         self.last_validation_step = state["progress"].get("last_validation_step", 0)
-        self._epoch_loader_rng = state["rng"].get("epoch_iterator")
+        rng = state["rng"]["ranks"][self.distributed.rank] if self.distributed.enabled else state["rng"]
+        self._epoch_loader_rng = rng.get("epoch_iterator")
         self._at_update_boundary = True
         self._stop_requested = False
         self.train_loader.set_epoch(self.epoch, self.next_batch)
-        self.writer.close()
-        self.writer = SummaryWriter(
-            log_dir=self.run_dir / "tensorboard", purge_step=self.global_step + 1,
-            flush_secs=self.config.logging.tensorboard_flush_secs,
-        )
+        if self.distributed.is_main:
+            self.writer.close()
+            self.writer = SummaryWriter(
+                log_dir=self.run_dir / "tensorboard", purge_step=self.global_step + 1,
+                flush_secs=self.config.logging.tensorboard_flush_secs,
+            )
         # Restore RNG last: construction and logging must not perturb continuation.
-        rng = state["rng"]
         random.setstate(rng["python"])
         torch.set_rng_state(rng["torch"])
         if self.device.type == "cuda":
-            torch.cuda.set_rng_state_all(rng["cuda"])
+            if self.distributed.enabled:
+                torch.cuda.set_rng_state(rng["cuda"][0], self.device)
+            else:
+                torch.cuda.set_rng_state_all(rng["cuda"])
         self.train_loader.generator.set_state(rng["train_loader"])
         self.validation_loader.generator.set_state(rng["validation_loader"])
 
     def save_checkpoint(self) -> Path:
         self.writer.flush()
-        return self.checkpoints.save(self)
+        if not self.distributed.enabled:
+            return self.checkpoints.save(self)
+        state = self.state_dict()
+        path_str: str | None = None
+        error: str | None = None
+        saved_exception: BaseException | None = None
+        if self.distributed.is_main:
+            try:
+                path_str = str(self.checkpoints.save(self, state=state))
+            except BaseException as exc:
+                saved_exception = exc
+                error = f"{type(exc).__name__}: {exc}"
+        path_str, error = self.distributed.broadcast_object((path_str, error), src=0)
+        if error is not None:
+            if saved_exception is not None:
+                raise saved_exception
+            raise RuntimeError(f"rank 0 failed to save checkpoint: {error}")
+        assert path_str is not None
+        return Path(path_str)
 
     def load_checkpoint(self, path: str | Path | None = None) -> None:
         self.checkpoints.load(self, path)

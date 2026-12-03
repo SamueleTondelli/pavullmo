@@ -165,6 +165,12 @@ class CheckpointConfig(Config):
     save_training_state: bool = True
 
 
+class DistributedConfig(Config):
+    strategy: Literal["none", "ddp"] = "none"
+    backend: Literal["nccl", "gloo"] = "nccl"
+    timeout_seconds: int = Field(default=1800, gt=0)
+
+
 class TrainerConfig(Config):
     """Common components; each training stage defines its own root subclass."""
 
@@ -174,6 +180,7 @@ class TrainerConfig(Config):
     runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
     checkpoint: CheckpointConfig = Field(default_factory=CheckpointConfig)
+    distributed: DistributedConfig = Field(default_factory=DistributedConfig)
 
     @model_validator(mode="after")
     def validate_name(self) -> Self:

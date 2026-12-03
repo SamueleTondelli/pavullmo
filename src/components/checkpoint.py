@@ -88,11 +88,16 @@ class CheckpointManager:
             raise FileNotFoundError(f"no checkpoints in {self.directory}")
         return paths[-1]
 
-    def save(self, trainer: CheckpointTrainer) -> Path:
+    def save(
+        self,
+        trainer: CheckpointTrainer,
+        *,
+        state: dict[str, Any] | None = None,
+    ) -> Path:
         path = self.directory / f"step_{trainer.global_step:08d}.pt"
         temporary: Path | None = None
         try:
-            state = trainer.state_dict()
+            state = trainer.state_dict() if state is None else state
             if not self.config.save_training_state:
                 state = {"model": state["model"]}
             payload = {

@@ -2,11 +2,12 @@
 
 from .checkpoint import CheckpointManager
 from .data import TokenBlockDataset, TrainDataLoader, ValidationDataLoader
+from .distributed import DistributedContext
 from .optimizer import Optimizer
 from .generic_trainer import GenericTrainer
 from .pretraining_trainer import PretrainingTrainer
 
 __all__ = [
-    "CheckpointManager", "GenericTrainer", "Optimizer", "TokenBlockDataset", "TrainDataLoader",
-    "PretrainingTrainer", "ValidationDataLoader",
+    "CheckpointManager", "DistributedContext", "GenericTrainer", "Optimizer",
+    "TokenBlockDataset", "TrainDataLoader", "PretrainingTrainer", "ValidationDataLoader",
 ]

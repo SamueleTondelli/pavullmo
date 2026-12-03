@@ -117,7 +117,11 @@ def run_training(
                else PretrainingTrainer(config.with_overrides(overrides) if overrides else config))
     with trainer:
         trainer.checkpoints.after_save = checkpoint_saved
-        context = training_context(trainer.output_dir) if training_context else nullcontext()
+        context = (
+            training_context(trainer.output_dir)
+            if training_context and trainer.distributed.is_main
+            else nullcontext()
+        )
         with context:
             trainer.train()
         return {
