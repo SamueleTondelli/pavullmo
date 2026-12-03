@@ -1,6 +1,6 @@
 # Curiosity v2 Setup & Safe Private Dataset Runbook
 
-Step-by-step copy-paste procedure for setting up `pavullmo` (branch `pretrain-scaling`) on the **Curiosity v2** cluster (`slogin01` + `dgx[01-02,05-13,20]` 8× B300 nodes) and safely downloading [`TorteLLM/fw2-hq-filtered`](https://huggingface.co/datasets/TorteLLM/fw2-hq-filtered).
+Step-by-step copy-paste procedure for setting up `pavullmo` (branch `pretrain-scaling-dgx`) on the **Curiosity v2** cluster (`slogin01` + `dgx[01-02,05-13,20]` 8× B300 nodes) and safely downloading [`TorteLLM/fw2-hq-filtered`](https://huggingface.co/datasets/TorteLLM/fw2-hq-filtered).
 
 ## Cluster Constraints Summary
 
@@ -14,16 +14,16 @@ Step-by-step copy-paste procedure for setting up `pavullmo` (branch `pretrain-sc
 ---
 
 > [!NOTE]
-> `.gitignore` in `pavullmo` ignores `scripts`. On your local machine before pushing `pretrain-scaling` to GitHub, stage the Curiosity SLURM scripts with `git add -f scripts/curiosity/` so they are included when cloning on `slogin01`.
+> `.gitignore` in `pavullmo` ignores `scripts`. On your local machine before pushing `pretrain-scaling-dgx` to GitHub, stage the Curiosity SLURM scripts with `git add -f scripts/curiosity/` so they are included when cloning on `slogin01`.
 
 ## Phase 1 — Clone `pavullmo`, Configure `curiosity.env`, and Initialize Directories
 
 Run on `slogin01` (note: `/lustre` is mounted on compute nodes only, so team subdirectories are created via `srun`):
 
 ```bash
-# 1. Clone pavullmo (branch: pretrain-scaling) into $HOME/pavullmo
+# 1. Clone pavullmo (branch: pretrain-scaling-dgx) into $HOME/pavullmo
 cd "$HOME"
-git clone -b pretrain-scaling https://github.com/SamueleTondelli/pavullmo.git "$HOME/pavullmo"
+git clone -b pretrain-scaling-dgx https://github.com/SamueleTondelli/pavullmo.git "$HOME/pavullmo"
 cd "$HOME/pavullmo"
 git status -sb
 
