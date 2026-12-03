@@ -1,0 +1,16 @@
+# Include explicitly for Curiosity v2 single-node multi-GPU DDP runs.
+# Pass runtime.dataset_dir, runtime.output_dir and runtime.runs_csv via
+# run config or --override pointing to your team Lustre directory.
+
+extends = ["ddp_config.toml"]
+
+[runtime]
+num_workers = 4
+pin_memory = true
+persistent_workers = true
+compile_model = true
+
+[checkpoint]
+interval_steps = 500
+keep_last = 2
+save_training_state = true

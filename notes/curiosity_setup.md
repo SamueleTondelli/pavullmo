@@ -1,0 +1,192 @@
+# Curiosity v2 Setup & Safe Private Dataset Runbook
+
+Step-by-step copy-paste procedure for setting up `pavullmo` (branch `pretrain-scaling`) on the **Curiosity v2** cluster (`slogin01` + `dgx[01-02,05-13,20]` 8× B300 nodes) and safely downloading [`TorteLLM/fw2-hq-filtered`](https://huggingface.co/datasets/TorteLLM/fw2-hq-filtered).
+
+## Cluster Constraints Summary
+
+- **Login node (`slogin01`)**: SLURM commands and lightweight git/file ops only — **never** run `uv sync`, dataset downloads, container builds, or Python compute directly on `slogin01`.
+- **User `$HOME`**: **50 GB** NFS quota (private, purged at end of hackathon). Store `~/.secrets/hf_token`, `~/.config/pavullmo/curiosity.env`, `~/pavullmo`, and `~/pavullmo/.venv` (~5.5 GB).
+- **Team shared folder (`$HOME/cic-team05` → `/lustre/storage/storage/hackathon_teams/cic-team05`)**: **300 GB** Lustre quota (shared with `cic-team05`, purged at end of hackathon). Store raw Parquet shards, future tokenized `uint16` shards, runs, `pretrain_runs.csv`, and SLURM logs.
+- **Compute scratch (`/raid/storage`)**: Fast local NVMe on `dgx*` nodes (ephemeral per job). All `scripts/curiosity/*.sbatch` jobs automatically keep `TMPDIR`, `UV_CACHE_DIR`, `HF_HOME`, `HF_XET_CACHE`, `TORCHINDUCTOR_CACHE_DIR`, and `TRITON_CACHE_DIR` here and clean up on exit.
+- **SLURM flags**: `--account=cic-hackathon`, `--partition=cineca`, `--qos=cic-team05`. CPU-only jobs (no `--gres`) work on `cineca` for dataset downloads.
+
+---
+
+> [!NOTE]
+> `.gitignore` in `pavullmo` ignores `scripts`. On your local machine before pushing `pretrain-scaling` to GitHub, stage the Curiosity SLURM scripts with `git add -f scripts/curiosity/` so they are included when cloning on `slogin01`.
+
+## Phase 1 — Verify Team Storage, Clone `pavullmo`, and Initialize Directories
+
+Run on `slogin01`:
+
+```bash
+# 1. Verify team Lustre mount and resolve its canonical path
+CURIOSITY_TEAM_DIR="$(readlink -f "$HOME/cic-team05")"
+echo "CURIOSITY_TEAM_DIR=$CURIOSITY_TEAM_DIR"
+ls -la "$CURIOSITY_TEAM_DIR/"
+df -h "$HOME" "$CURIOSITY_TEAM_DIR"
+
+# 2. Clone pavullmo (branch: pretrain-scaling) into $HOME/pavullmo
+cd "$HOME"
+git clone -b pretrain-scaling https://github.com/SamueleTondelli/pavullmo.git "$HOME/pavullmo"
+cd "$HOME/pavullmo"
+git status -sb
+
+# 3. Persist cluster config outside the repo
+mkdir -p "$HOME/.config/pavullmo"
+cat > "$HOME/.config/pavullmo/curiosity.env" <<EOF
+CURIOSITY_TEAM_DIR=$CURIOSITY_TEAM_DIR
+EOF
+chmod 600 "$HOME/.config/pavullmo/curiosity.env"
+
+# 4. Create shared team subdirectories (group-writable for cic-team05)
+mkdir -p \
+  "$CURIOSITY_TEAM_DIR/datasets/raw" \
+  "$CURIOSITY_TEAM_DIR/datasets/tokens" \
+  "$CURIOSITY_TEAM_DIR/runs" \
+  "$CURIOSITY_TEAM_DIR/results" \
+  "$CURIOSITY_TEAM_DIR/logs/slurm"
+```
+
+---
+
+## Phase 2 — Provision Fine-Grained Read-Only HF Token Safely
+
+Before running this on `slogin01`, create a **fine-grained Read-only** Hugging Face token scoped to `TorteLLM/fw2-hq-filtered` (or read-only on `TorteLLM`).
+
+Run on `slogin01` (hidden prompt keeps the token out of shell history and creates `chmod 600`):
+
+```bash
+(
+  umask 077
+  mkdir -p "$HOME/.secrets"
+  chmod 700 "$HOME/.secrets"
+  read -rsp "Paste fine-grained READ-ONLY HF token (input hidden): " HF_TOK
+  echo
+  printf '%s\n' "$HF_TOK" > "$HOME/.secrets/hf_token"
+  unset HF_TOK
+  chmod 600 "$HOME/.secrets/hf_token"
+)
+ls -ld "$HOME/.secrets" "$HOME/.secrets/hf_token"
+```
+
+> Never copy `hf_token` into `$CURIOSITY_TEAM_DIR`, Git, or `--override` arguments. The downloader enforces `chmod 600`/`400` and aborts if permissions are wider.
+
+---
+
+## Phase 3 — Build `.venv` and Verify B300 (`sm_103`) Stack via SLURM
+
+Submit the 1-GPU setup & verification job from `~/pavullmo`:
+
+```bash
+cd "$HOME/pavullmo"
+source "$HOME/.config/pavullmo/curiosity.env"
+sbatch -o "$CURIOSITY_TEAM_DIR/logs/slurm/setup-%j.out" scripts/curiosity/setup_env.sbatch
+squeue --me
+```
+
+Watch the log once running (replace `<JOBID>`):
+
+```bash
+tail -f "$CURIOSITY_TEAM_DIR/logs/slurm/setup-<JOBID>.out"
+```
+
+Verify in the completed log:
+- `uv sync --frozen --python 3.12` finished cleanly and `du -sh "$HOME"` is well below 50 GB (around 5–7 GB).
+- `Default GQA SDPA (fwd+bwd): PASSED` and `Compiled DecoderTransformer (fwd+bwd): PASSED`.
+- All CPU unit tests passed.
+- Note on `causal_conv1d`: `300m_tuned_config.toml` sets `canon_layers = false`, so a warning on `causal_conv1d` does not block 330M/660M/1B runs.
+
+### Contingency B — If `torch==2.9.1+cu128` Fails on B300 (`sm_103`)
+
+If the B300 probe reports kernel-image or SDPA/compile errors on `sm_103`, switch execution to an NVIDIA NGC PyTorch container (via Curiosity's Pyxis/Enroot) instead of modifying `uv.lock`:
+
+```bash
+# Test interactive NGC PyTorch container on 1 B300 via Pyxis/Enroot:
+srun -A cic-hackathon -p cineca --qos=cic-team05 --gres=gpu:b300:1 --cpus-per-task=8 --time=00:15:00 \
+  --container-image=nvcr.io/nvidia/pytorch:25.11-py3 \
+  --container-mounts="$HOME/pavullmo:/workspace/pavullmo,$CURIOSITY_TEAM_DIR:/team" \
+  bash -c 'cd /workspace/pavullmo && python3 src/pavullmo/check_environment.py'
+```
+
+*(Adjust the NGC image tag to the latest tag available on Curiosity if needed; check `/raid/enroot` or cached images with `#cluster_support`.)*
+
+---
+
+## Phase 4 — Dry-Run Inspect `TorteLLM/fw2-hq-filtered` (Metadata Only)
+
+Run a short CPU-only `srun` to resolve the commit SHA, check whether all 6 chunks are finalized, and inspect exact GB vs the 300 GB team quota (writes nothing to `$CURIOSITY_TEAM_DIR`):
+
+```bash
+cd "$HOME/pavullmo"
+srun -A cic-hackathon -p cineca --qos=cic-team05 -N 1 -n 1 --cpus-per-task=4 --time=00:05:00 \
+  env DRY_RUN=1 bash scripts/curiosity/download_fw2hq.sbatch
+```
+
+Check `finalized`, `chunks`, `remaining_download_gb`, and `fits_max_total_gb` in the JSON output before downloading data shards.
+
+---
+
+## Phase 5 — 1-Shard Smoke Download
+
+Download 1 Parquet shard + manifests (`LIMIT_FILES=1`) to confirm end-to-end authentication, triple verification, atomic `.download_state.json`, and zero `$HOME/.cache` growth:
+
+```bash
+cd "$HOME/pavullmo"
+srun -A cic-hackathon -p cineca --qos=cic-team05 -N 1 -n 1 --cpus-per-task=4 --time=00:10:00 \
+  env LIMIT_FILES=1 bash scripts/curiosity/download_fw2hq.sbatch
+
+ls -lh "$HOME/cic-team05/datasets/raw/fw2-hq-filtered/data/"
+ls -la "$HOME/.cache" "$HOME/cic-team05/datasets/raw/fw2-hq-filtered/"
+```
+
+---
+
+## Phase 6 — Full Resumable Download & Offline Integrity Audit
+
+Submit the CPU-only SLURM download job (default `--max-total-gb 140 --min-free-gb 20 --workers 2`):
+
+```bash
+cd "$HOME/pavullmo"
+source "$HOME/.config/pavullmo/curiosity.env"
+sbatch -o "$CURIOSITY_TEAM_DIR/logs/slurm/download-%j.out" scripts/curiosity/download_fw2hq.sbatch
+squeue --me
+```
+
+Optional overrides when submitting:
+- Require finalized top-level `manifest.json` before downloading:
+  `sbatch --export=ALL,REQUIRE_FINALIZED=1 -o "$CURIOSITY_TEAM_DIR/logs/slurm/download-%j.out" scripts/curiosity/download_fw2hq.sbatch`
+- Download specific chunks only (e.g., if chunking under tight disk headroom):
+  `sbatch --export=ALL,CHUNKS=1,2 -o "$CURIOSITY_TEAM_DIR/logs/slurm/download-%j.out" scripts/curiosity/download_fw2hq.sbatch`
+
+If the job hits the 4-hour walltime or new chunks finish uploading on Hugging Face, resubmit the exact same `sbatch` command — verified shards recorded in `.download_state.json` are skipped automatically.
+
+After completion, run an offline integrity audit (zero network calls):
+
+```bash
+cd "$HOME/pavullmo"
+srun -A cic-hackathon -p cineca --qos=cic-team05 -N 1 -n 1 --cpus-per-task=4 --time=00:15:00 \
+  env VERIFY_ONLY=1 REQUIRE_FINALIZED=1 bash scripts/curiosity/download_fw2hq.sbatch
+```
+
+*(Omit `REQUIRE_FINALIZED=1` if you intentionally downloaded a partial subset of chunks.)*
+
+---
+
+## Phase 7 — 8× B300 DDP Sanity Check & Quota Hygiene
+
+Verify 8-GPU NCCL `ProcessGroup` and BF16 `all_reduce` across all 8 B300s on a node:
+
+```bash
+cd "$HOME/pavullmo"
+source "$HOME/.config/pavullmo/curiosity.env"
+sbatch -o "$CURIOSITY_TEAM_DIR/logs/slurm/ddp-test-%j.out" scripts/curiosity/test_ddp_b300.sbatch
+```
+
+### Quota & Hackathon Cleanup Reminders
+
+1. **Combined dataset + tokens footprint**: Under the **300 GB** `cic-team05` Lustre quota, if raw Parquet (`~60–90 GB`) plus future pre-tokenized `uint16` shards (`~85–100 GB`) leaves too little headroom for 330M/660M/1B optimizer checkpoints:
+   - Either tokenize in chunks (`CHUNKS=1`, tokenize, remove raw chunk shards), or
+   - Once all `uint16` token shards and `metadata.json` are built and verified, remove `$CURIOSITY_TEAM_DIR/datasets/raw/fw2-hq-filtered` (the raw dataset stays safely hosted on Hugging Face) to free ~60–90 GB for checkpoints.
+2. **Pretraining preset**: When launching runs on Curiosity, include `--extends curiosity_config` (which sets `distributed.strategy = "ddp"`) and pass `--override "runtime.dataset_dir=$CURIOSITY_TEAM_DIR/datasets/tokens;runtime.output_dir=$CURIOSITY_TEAM_DIR/runs;runtime.runs_csv=$CURIOSITY_TEAM_DIR/results/pretrain_runs.csv"`.
+3. **Off-cluster backup**: Both `$HOME` and `$CURIOSITY_TEAM_DIR` are purged without backup after the hackathon — transfer final checkpoints, `config.toml`, TensorBoard events, and `pretrain_runs.csv` via `scp` or upload to Hugging Face before access ends.
