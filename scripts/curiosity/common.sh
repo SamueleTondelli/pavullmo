@@ -137,6 +137,24 @@ load_curiosity_modules() {
     fi
 }
 
+configure_b300_triton() {
+    if type module >/dev/null 2>&1; then
+        module load cuda12.9/toolkit/12.9.1 2>/dev/null || true
+    fi
+    local ptxas_bin=""
+    if command -v ptxas >/dev/null 2>&1; then
+        ptxas_bin="$(command -v ptxas)"
+    elif [[ -x "/cm/shared/apps/cuda12.9/toolkit/12.9.1/bin/ptxas" ]]; then
+        ptxas_bin="/cm/shared/apps/cuda12.9/toolkit/12.9.1/bin/ptxas"
+    fi
+    if [[ -n "$ptxas_bin" && -x "$ptxas_bin" ]]; then
+        export TRITON_PTXAS_PATH="$ptxas_bin"
+        export TRITON_PTXAS_BLACKWELL_PATH="$ptxas_bin"
+    else
+        echo "[warn] CUDA 12.9+ ptxas not found; torch.compile on B300 (sm_103a) may fail." >&2
+    fi
+}
+
 ensure_hf_token_file() {
     local token_file="${HF_TOKEN_FILE:-$HOME/.secrets/hf_token}"
     if [[ -n "${HF_TOKEN:-}" || -n "${HUGGING_FACE_HUB_TOKEN:-}" ]]; then

@@ -8,6 +8,7 @@ Step-by-step copy-paste procedure for setting up `pavullmo` (branch `pretrain-sc
 - **User `$HOME`**: **50 GB** NFS quota (private, purged at end of hackathon). Store `~/.secrets/hf_token`, `~/.config/pavullmo/curiosity.env`, `~/logs/slurm/` (tiny SLURM stdout/stderr logs so `tail -f` works from `slogin01`), `~/pavullmo`, and `~/pavullmo/.venv` (~5.5 GB).
 - **Team shared folder (`$HOME/cic-team05` → `/lustre/storage/storage/hackathon_teams/cic-team05`)**: **300 GB** Lustre quota mounted **on compute nodes (`dgx*`) only**, not on `slogin01` (shared with `cic-team05`, purged at end of hackathon). Store raw Parquet shards, future tokenized `uint16` shards, runs, and `pretrain_runs.csv`.
 - **Compute scratch (`/raid/storage`)**: Fast local NVMe on `dgx*` nodes (ephemeral per job). All `scripts/curiosity/*.sbatch` jobs automatically keep `TMPDIR`, `UV_CACHE_DIR`, `HF_HOME`, `HF_XET_CACHE`, `TORCHINDUCTOR_CACHE_DIR`, and `TRITON_CACHE_DIR` here and clean up on exit.
+- **B300 (`sm_103a`) `torch.compile`**: `triton==3.5.1` (from `torch==2.9.1+cu128`) bundles CUDA 12.8 `ptxas`, which rejects `sm_103a`. `common.sh` (`configure_b300_triton`) loads `cuda12.9/toolkit/12.9.1` and exports `TRITON_PTXAS_PATH` and `TRITON_PTXAS_BLACKWELL_PATH` so `torch.compile` works natively without modifying `uv.lock`.
 - **SLURM flags**: `--account=cic-hackathon`, `--partition=cineca`, `--qos=cic-team05`. CPU-only jobs (no `--gres`) work on `cineca` for dataset downloads.
 
 ---
@@ -99,8 +100,9 @@ tail -f "$HOME/logs/slurm/setup-<JOBID>.out"
 ```
 
 Verify in the completed log:
-- `uv sync --frozen --python 3.12` finished cleanly and `du -sh "$HOME"` is well below 50 GB (around 5–7 GB).
-- `Default GQA SDPA (fwd+bwd): PASSED` and `Compiled DecoderTransformer (fwd+bwd): PASSED`.
+- `uv sync --frozen --python 3.12` finished cleanly and `du -sh "$HOME"` is well below 50 GB (around 5.8 GB).
+- `TRITON_PTXAS_PATH=/cm/shared/apps/cuda12.9/toolkit/12.9.1/bin/ptxas` is set (required so Triton compiles `sm_103a` kernels without modifying `uv.lock`).
+- `Default GQA SDPA (fwd+bwd): PASSED`, `SDPA FLASH_ATTENTION: PASSED`, and `Compiled DecoderTransformer (fwd+bwd): PASSED`.
 - All CPU unit tests passed.
 - Note on `causal_conv1d`: `300m_tuned_config.toml` sets `canon_layers = false`, so a warning on `causal_conv1d` does not block 330M/660M/1B runs.
 

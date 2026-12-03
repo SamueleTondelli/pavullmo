@@ -34,6 +34,7 @@ source "$REPO_DIR/scripts/curiosity/common.sh"
 require_compute_node
 resolve_team_dir_optional
 setup_job_scratch
+configure_b300_triton
 
 cd "$REPO_DIR"
 

@@ -35,6 +35,7 @@ require_compute_node
 resolve_team_dir_optional
 load_curiosity_modules
 setup_job_scratch
+configure_b300_triton
 
 cd "$REPO_DIR"
 
@@ -47,6 +48,7 @@ nvidia-smi -L
 if command -v nvcc >/dev/null 2>&1; then
     nvcc --version | tail -n 2
 fi
+echo "TRITON_PTXAS_PATH=${TRITON_PTXAS_PATH:-<bundled>}"
 if [[ -n "${CURIOSITY_TEAM_DIR:-}" ]]; then
     df -h "$HOME" "$CURIOSITY_TEAM_DIR" "$JOB_SCRATCH"
 else
