@@ -117,7 +117,10 @@ class GenericTrainer[ConfigT: TrainerConfig]:
                 trainable_parameter_count,
             )
             self.optimizer = Optimizer(
-                self.config.optimizer, self.model, total_steps=total_steps
+                self.config.optimizer,
+                self.model,
+                total_steps=total_steps,
+                distributed=self.distributed,
             )
             if self.distributed.enabled:
                 ddp_kwargs: dict[str, Any] = (

@@ -85,6 +85,7 @@ fi
 
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 export TORCH_NCCL_ASYNC_ERROR_HANDLING=1
+export NSYS_TMPDIR="$TMPDIR"
 export PAVULLMO_NVTX=1
 export PAVULLMO_PROFILE_START_STEP="$PROFILE_START_STEP"
 export PAVULLMO_PROFILE_STOP_STEP="$PROFILE_STOP_STEP"
@@ -150,7 +151,9 @@ cp -f "$REP_PATH" "$DEST_REP"
 echo "=== NSIGHT SYSTEMS SUMMARY ($DEST_REP) ==="
 nsys stats --force-export=true \
     --report nvtx_sum \
+    --report nvtx_gpu_proj_sum \
     --report cuda_gpu_kern_sum \
+    --report cuda_gpu_mem_time_sum \
     --report cuda_api_sum \
     --format table \
     "$REP_PATH" | tee "$DEST_STATS"

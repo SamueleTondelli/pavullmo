@@ -19,7 +19,7 @@ from src.model.model import (
     DecoderTransformer, RoPE, SwiGLUFFN, TransformerBlock,
 )
 from components.data import TokenBlockDataset, TrainDataLoader, ValidationDataLoader
-from components.optimizer import Optimizer
+from components.optimizer import BatchedMuon, Optimizer
 
 
 def model_config(**overrides):
@@ -194,6 +194,82 @@ class OptimizerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "eligible hidden"):
             Optimizer(self.config("muon_adamw"), torch.nn.Embedding(32, 16), total_steps=8)
 
+    def test_batched_muon_matches_pytorch_muon_cpu_and_state_dict_interop(self):
+        cfg = ModelConfig(
+            vocab_size=32, n_blocks=3, embed_dim=16, attn_heads=4,
+            num_kv_heads=2, split_qkv_projections=True, ffn_dim=32, seq_len=8,
+        )
+        for nesterov, adjust_lr_fn, weight_decay in (
+            (True, "match_rms_adamw", 0.05),
+            (False, "original", 0.0),
+        ):
+            with self.subTest(nesterov=nesterov, adjust_lr_fn=adjust_lr_fn, weight_decay=weight_decay):
+                torch.manual_seed(11)
+                ref_model = DecoderTransformer(cfg)
+                bat_model = copy.deepcopy(ref_model)
+                ref_params = [
+                    p for n, p in ref_model.named_parameters()
+                    if p.requires_grad and p.ndim == 2 and n != "embeddings.weight"
+                ]
+                bat_params = [
+                    p for n, p in bat_model.named_parameters()
+                    if p.requires_grad and p.ndim == 2 and n != "embeddings.weight"
+                ]
+                ref_opt = torch.optim.Muon(
+                    ref_params, lr=0.01, weight_decay=weight_decay,
+                    momentum=0.95, nesterov=nesterov, adjust_lr_fn=adjust_lr_fn,
+                )
+                bat_opt = BatchedMuon(
+                    bat_params, lr=0.01, weight_decay=weight_decay,
+                    momentum=0.95, nesterov=nesterov, adjust_lr_fn=adjust_lr_fn,
+                )
+                self.assertIsInstance(bat_opt, torch.optim.Muon)
+                # Ensure all 4 distinct 2D parameter shapes exist in the fixture.
+                self.assertEqual(len({tuple(p.shape) for p in bat_params}), 4)
+
+                for step in range(3):
+                    torch.manual_seed(100 + step)
+                    x = torch.randint(0, 32, (2, 8))
+                    for m in (ref_model, bat_model):
+                        m.zero_grad(set_to_none=True)
+                        m(x).square().mean().backward()
+                    ref_opt.step()
+                    bat_opt.step()
+
+                for (name, p_ref), (_, p_bat) in zip(
+                    ref_model.named_parameters(), bat_model.named_parameters(),
+                ):
+                    torch.testing.assert_close(p_bat, p_ref, rtol=1e-5, atol=1e-6)
+
+                # Bidirectional state_dict compatibility with torch.optim.Muon.
+                clone_model = copy.deepcopy(ref_model)
+                clone_params = [
+                    p for n, p in clone_model.named_parameters()
+                    if p.requires_grad and p.ndim == 2 and n != "embeddings.weight"
+                ]
+                clone_bat = BatchedMuon(
+                    clone_params, lr=0.01, weight_decay=weight_decay,
+                    momentum=0.95, nesterov=nesterov, adjust_lr_fn=adjust_lr_fn,
+                )
+                clone_bat.load_state_dict(copy.deepcopy(ref_opt.state_dict()))
+
+                torch.manual_seed(200)
+                x_next = torch.randint(0, 32, (2, 8))
+                for m, opt in ((ref_model, ref_opt), (clone_model, clone_bat)):
+                    m.zero_grad(set_to_none=True)
+                    m(x_next).square().mean().backward()
+                    opt.step()
+                for p_ref, p_clone in zip(ref_model.parameters(), clone_model.parameters()):
+                    torch.testing.assert_close(p_clone, p_ref, rtol=1e-5, atol=1e-6)
+
+                # And loading BatchedMuon's state_dict back into torch.optim.Muon.
+                ref_opt2 = torch.optim.Muon(
+                    ref_params, lr=0.01, weight_decay=weight_decay,
+                    momentum=0.95, nesterov=nesterov, adjust_lr_fn=adjust_lr_fn,
+                )
+                ref_opt2.load_state_dict(copy.deepcopy(clone_bat.state_dict()))
+                self.assertEqual(len(ref_opt2.state), len(ref_params))
+
 
 @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.is_bf16_supported(), "requires BF16 CUDA")
 class OptimizerCudaTests(unittest.TestCase):
@@ -218,6 +294,46 @@ class OptimizerCudaTests(unittest.TestCase):
                     self.assertEqual(parameter.dtype, torch.float32)
                     self.assertTrue(torch.isfinite(parameter).all())
                     self.assertTrue(torch.isfinite(parameter.grad).all())
+
+    def test_batched_muon_matches_pytorch_muon_on_cuda(self):
+        cfg = ModelConfig(
+            vocab_size=32, n_blocks=3, embed_dim=16, attn_heads=4,
+            num_kv_heads=2, split_qkv_projections=True, ffn_dim=32, seq_len=8,
+        )
+        torch.manual_seed(13)
+        ref_model = DecoderTransformer(cfg).cuda()
+        bat_model = copy.deepcopy(ref_model)
+        ref_params = [
+            p for n, p in ref_model.named_parameters()
+            if p.requires_grad and p.ndim == 2 and n != "embeddings.weight"
+        ]
+        bat_params = [
+            p for n, p in bat_model.named_parameters()
+            if p.requires_grad and p.ndim == 2 and n != "embeddings.weight"
+        ]
+        ref_opt = torch.optim.Muon(
+            ref_params, lr=0.01, weight_decay=0.05, momentum=0.95,
+            nesterov=True, adjust_lr_fn="match_rms_adamw",
+        )
+        bat_opt = BatchedMuon(
+            bat_params, lr=0.01, weight_decay=0.05, momentum=0.95,
+            nesterov=True, adjust_lr_fn="match_rms_adamw",
+        )
+        for step in range(2):
+            torch.manual_seed(300 + step)
+            inputs = torch.randint(0, 32, (2, 8), device="cuda")
+            for model, opt in ((ref_model, ref_opt), (bat_model, bat_opt)):
+                model.zero_grad(set_to_none=True)
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    logits = model(inputs)
+                    loss = torch.nn.functional.cross_entropy(logits.flatten(0, 1), inputs.flatten())
+                loss.backward()
+                opt.step()
+
+        for p_ref, p_bat in zip(ref_params, bat_params):
+            self.assertEqual(p_bat.dtype, torch.float32)
+            self.assertEqual(bat_opt.state[p_bat]["momentum_buffer"].dtype, torch.float32)
+            torch.testing.assert_close(p_bat, p_ref, rtol=1e-3, atol=5e-4)
 
 
 class DataLoaderTests(unittest.TestCase):

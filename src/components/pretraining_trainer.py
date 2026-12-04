@@ -241,7 +241,7 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
         return values
 
     def compute_loss(
-        self, logits: torch.Tensor, *, targets: torch.Tensor, metrics: dict[str, float],
+        self, logits: torch.Tensor, *, targets: torch.Tensor, metrics: dict[str, torch.Tensor],
     ) -> torch.Tensor:
         """Pretraining objective, scaled for this trainer's accumulation group."""
         training = self.config.training
@@ -249,11 +249,11 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
         z_loss = (logits.float().logsumexp(dim=-1).square().mean()
                   if training.z_loss_coefficient else loss.new_zeros(()))
         objective = loss + training.z_loss_coefficient * z_loss
-        is_finite = bool(torch.isfinite(objective).item())
-        if not is_finite and not self.distributed.enabled:
-            raise FloatingPointError(f"non-finite training objective at step {self.global_step + 1}")
-        metrics.update(loss=loss.detach().item(), objective=objective.detach().item(),
-                       z_loss=z_loss.detach().item(), nonfinite=0.0 if is_finite else 1.0)
+        detached_objective = objective.detach()
+        metrics["loss"] = loss.detach()
+        metrics["objective"] = detached_objective
+        metrics["z_loss"] = z_loss.detach()
+        metrics["nonfinite"] = (~torch.isfinite(detached_objective)).to(dtype=torch.float64)
         return objective / training.grad_accum_steps
 
     def _update(self, iterator) -> dict[str, float]:
@@ -262,54 +262,79 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
         with nvtx_range("train_step", enabled=self._nvtx):
             self.model.zero_grad(set_to_none=True)
             training = self.config.training
-            loss_sum = objective_sum = z_loss_sum = 0.0
-            nonfinite = 0.0
+            loss_tensors: list[torch.Tensor] = []
+            objective_tensors: list[torch.Tensor] = []
+            z_loss_tensors: list[torch.Tensor] = []
+            nonfinite_tensors: list[torch.Tensor] = []
             tokens = 0
             for microbatch in range(training.grad_accum_steps):
                 with nvtx_range("data_h2d", enabled=self._nvtx):
                     inputs, targets = next(iterator)
                     inputs = inputs.to(self.device, non_blocking=True)
                     targets = targets.to(self.device, non_blocking=True)
-                loss_metrics: dict[str, float] = {}
+                loss_metrics: dict[str, torch.Tensor] = {}
                 with nvtx_range("forward_backward", enabled=self._nvtx):
                     self.forward_backward(
                         inputs, self.compute_loss,
                         loss_kwargs={"targets": targets, "metrics": loss_metrics},
                         sync_gradients=microbatch == training.grad_accum_steps - 1,
                     )
-                loss_sum += loss_metrics["loss"]
-                objective_sum += loss_metrics["objective"]
-                z_loss_sum += loss_metrics["z_loss"]
-                nonfinite += loss_metrics.get("nonfinite", 0.0)
+                loss_tensors.append(loss_metrics["loss"])
+                objective_tensors.append(loss_metrics["objective"])
+                z_loss_tensors.append(loss_metrics["z_loss"])
+                nonfinite_tensors.append(loss_metrics["nonfinite"])
                 tokens += targets.numel()
-                if self.config.runtime.compile_model and microbatch == 0 and not self.distributed.enabled:
+                if (
+                    self.config.runtime.compile_model
+                    and training.grad_accum_steps > 1
+                    and microbatch == 0
+                    and not self.distributed.enabled
+                ):
                     # Compiled backward can return gradients backed by CUDA-graph
                     # storage. Own the accumulation buffers before the next replay.
                     for parameter in self.model.parameters():
                         if parameter.grad is not None:
                             parameter.grad = parameter.grad.clone()
 
+            step_stats = torch.stack([
+                torch.stack(loss_tensors).to(dtype=torch.float64).sum(),
+                torch.stack(objective_tensors).to(dtype=torch.float64).sum(),
+                torch.stack(z_loss_tensors).to(dtype=torch.float64).sum(),
+                torch.tensor(float(tokens), dtype=torch.float64, device=self.device),
+                torch.stack(nonfinite_tensors).to(dtype=torch.float64).sum(),
+            ])
             if self.distributed.enabled:
                 with nvtx_range("ddp_metrics_allreduce", enabled=self._nvtx):
-                    reduced = self.distributed.all_reduce_sum(torch.tensor(
-                        [loss_sum, objective_sum, z_loss_sum, float(tokens), nonfinite],
-                        dtype=torch.float64, device=self.device,
-                    ))
-                    loss_sum = reduced[0].item() / self.distributed.world_size
-                    objective_sum = reduced[1].item() / self.distributed.world_size
-                    z_loss_sum = reduced[2].item() / self.distributed.world_size
-                    tokens = int(round(reduced[3].item()))
-                    if reduced[4].item() > 0.0:
-                        raise FloatingPointError(f"non-finite training objective at step {self.global_step + 1}")
+                    step_stats = self.distributed.all_reduce_sum(step_stats)
 
             next_step = self.global_step + 1
             metrics = self._diagnostics() if (self.distributed.is_main and (
                       next_step == 1 or next_step == self.total_steps
                       or next_step % self.config.logging.diagnostics_interval == 0)) else {}
             with nvtx_range("grad_clip", enabled=self._nvtx):
-                gradient_norm = torch.nn.utils.clip_grad_norm_(
-                    self.model.parameters(), training.max_grad_norm, error_if_nonfinite=True,
-                ).item()
+                gradient_norm_t = torch.nn.utils.clip_grad_norm_(
+                    self.model.parameters(), training.max_grad_norm, error_if_nonfinite=False,
+                )
+            with nvtx_range("step_stats_sync", enabled=self._nvtx):
+                host_stats = torch.cat([
+                    step_stats,
+                    gradient_norm_t.detach().to(device=self.device, dtype=torch.float64).reshape(1),
+                ]).tolist()
+
+            divisor = self.distributed.world_size if self.distributed.enabled else 1
+            loss_sum = host_stats[0] / divisor
+            objective_sum = host_stats[1] / divisor
+            z_loss_sum = host_stats[2] / divisor
+            tokens = int(round(host_stats[3]))
+            nonfinite = host_stats[4]
+            gradient_norm = host_stats[5]
+            if nonfinite > 0.0:
+                raise FloatingPointError(f"non-finite training objective at step {self.global_step + 1}")
+            if not math.isfinite(gradient_norm):
+                raise RuntimeError(
+                    "The total norm of order 2.0 for gradients from `parameters` is "
+                    "non-finite, so it cannot be clipped."
+                )
             for name, optimizer in self.optimizer.optimizers.items():
                 for index, group in enumerate(optimizer.param_groups):
                     metrics[f"learning_rates/{name}/group_{index}"] = group["lr"]

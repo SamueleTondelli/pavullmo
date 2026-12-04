@@ -385,6 +385,95 @@ class MultiProcessDDPTests(unittest.TestCase):
             text = (out_dir / f"rank_{rank}.txt").read_text()
             self.assertIn("non-finite training objective", text)
 
+    def test_ddp_batched_muon_sharded_non_divisible_buckets_matches_single_process(self):
+        single_root = self.root / "gqa-single"
+        ddp_root = self.root / "gqa-ddp"
+        resumed_root = self.root / "gqa-resumed"
+        for target in (single_root, ddp_root, resumed_root):
+            _write_artifact(target, "train", 257)
+            _write_artifact(target, "validation", 89)
+
+        model_overrides = {
+            "vocab_size": 32,
+            "n_blocks": 3,
+            "embed_dim": 16,
+            "attn_heads": 4,
+            "num_kv_heads": 2,
+            "split_qkv_projections": True,
+            "ffn_dim": 32,
+            "seq_len": 8,
+            "dropout": 0.0,
+        }
+        single_cfg_dict = _base_config_dict(
+            single_root,
+            name="gqa-muon",
+            batch_size=4,
+            grad_accum_steps=1,
+            optimizer="muon_adamw",
+            max_steps=4,
+            strategy="none",
+        )
+        single_cfg_dict["model"] = model_overrides
+        with patch("components.generic_trainer._select_device", return_value=torch.device("cpu")):
+            with PretrainingTrainer(PretrainingConfig.from_dict(single_cfg_dict)) as single:
+                single.train()
+                expected_model = copy.deepcopy(single.model.state_dict())
+                expected_train = single.train_loss
+                expected_val = single.validation_loss
+
+        ddp_cfg_dict = _base_config_dict(
+            ddp_root,
+            name="gqa-muon",
+            batch_size=2,
+            grad_accum_steps=1,
+            optimizer="muon_adamw",
+            max_steps=4,
+            strategy="ddp",
+        )
+        ddp_cfg_dict["model"] = model_overrides
+        out_path = str(ddp_root / "ddp_out.pt")
+        mp.spawn(
+            _ddp_parity_worker,
+            args=(2, _free_port(), ddp_cfg_dict, out_path),
+            nprocs=2,
+            join=True,
+        )
+        actual = torch.load(out_path, map_location="cpu", weights_only=False)
+        self.assertAlmostEqual(actual["train_loss"], expected_train, places=5)
+        self.assertAlmostEqual(actual["validation_loss"], expected_val, places=5)
+        for name, tensor in expected_model.items():
+            torch.testing.assert_close(actual["model"][name], tensor, rtol=1e-5, atol=1e-6)
+
+        # Also verify interrupted stop + checkpoint resume with sharded BatchedMuon.
+        resumed_cfg_dict = _base_config_dict(
+            resumed_root,
+            name="gqa-muon",
+            batch_size=2,
+            grad_accum_steps=1,
+            optimizer="muon_adamw",
+            max_steps=4,
+            strategy="ddp",
+        )
+        resumed_cfg_dict["model"] = model_overrides
+        checkpoint_ref = resumed_root / "checkpoint_path.txt"
+        resumed_out = str(resumed_root / "resumed_state.pt")
+        mp.spawn(
+            _ddp_stop_worker,
+            args=(2, _free_port(), resumed_cfg_dict, str(checkpoint_ref), 0, 2),
+            nprocs=2,
+            join=True,
+        )
+        checkpoint_path = checkpoint_ref.read_text().strip()
+        mp.spawn(
+            _ddp_resume_worker,
+            args=(2, _free_port(), checkpoint_path, resumed_out),
+            nprocs=2,
+            join=True,
+        )
+        resumed_state = torch.load(resumed_out, map_location="cpu", weights_only=True)
+        for name, tensor in expected_model.items():
+            torch.testing.assert_close(resumed_state["model"][name], tensor, rtol=1e-5, atol=1e-6)
+
 
 def _ddp_cuda_nccl_worker(rank: int, world_size: int, port: int, config_dict: dict, out_path: str) -> None:
     os.environ["MASTER_ADDR"] = "127.0.0.1"

@@ -6,12 +6,301 @@ import math
 from typing import Any
 
 import torch
+import torch.distributed as dist
 from loguru import logger
 from torch.optim.lr_scheduler import LambdaLR
 
 from config import OptimizerConfig
 
+from .distributed import DistributedContext
 from .profiling import nvtx_range
+
+
+def _adjust_lr(
+    lr: float, adjust_lr_fn: str | None, param_shape: tuple[int, int] | torch.Size,
+) -> float:
+    """Match torch.optim.Muon learning-rate scaling across matrix shapes."""
+    rows, cols = param_shape[:2]
+    if adjust_lr_fn is None or adjust_lr_fn == "original":
+        adjusted_ratio = math.sqrt(max(1.0, rows / cols))
+    elif adjust_lr_fn == "match_rms_adamw":
+        adjusted_ratio = 0.2 * math.sqrt(max(rows, cols))
+    else:
+        adjusted_ratio = 1.0
+    return lr * adjusted_ratio
+
+
+def _batched_newton_schulz_wide(
+    xs: torch.Tensor,
+    ns_coefficients: tuple[float, float, float],
+    ns_steps: int,
+    eps: float,
+) -> torch.Tensor:
+    """Run batched quintic Newton-Schulz on wide-or-square BF16 matrices [K, r, c]."""
+    if ns_steps >= 100:
+        raise ValueError("Number of steps must be less than 100 for computational efficiency")
+    if xs.ndim != 3:
+        raise ValueError("Input tensor must have shape [batch, rows, cols]")
+    if len(ns_coefficients) != 3:
+        raise ValueError("Coefficients must be a tuple of exactly 3 values")
+
+    a, b, c = ns_coefficients
+    norms = xs.norm(dim=(-2, -1), keepdim=True).clamp_(min=eps)
+    ortho = xs / norms
+    for _ in range(ns_steps):
+        gram = torch.bmm(ortho, ortho.transpose(-2, -1))
+        gram_update = torch.baddbmm(gram, gram, gram, beta=b, alpha=c)
+        ortho = torch.baddbmm(ortho, gram_update, ortho, beta=a)
+    return ortho if ortho.is_contiguous() else ortho.contiguous()
+
+
+def _update_momentum_buffers(
+    params: list[torch.Tensor],
+    grads: list[torch.Tensor],
+    bufs: list[torch.Tensor],
+    *,
+    momentum: float,
+    nesterov: bool,
+) -> list[torch.Tensor]:
+    """Update Muon momentum buffers and return Nesterov or standard updates."""
+    updates: list[torch.Tensor] = [torch.empty(0)] * len(params)
+    by_device_dtype: dict[tuple[torch.device, torch.dtype], list[int]] = {}
+    for index, (param, grad) in enumerate(zip(params, grads)):
+        if grad.ndim != 2:
+            raise ValueError("Param gradient must be a 2D matrix")
+        by_device_dtype.setdefault((param.device, param.dtype), []).append(index)
+
+    for indices in by_device_dtype.values():
+        device_grads = [grads[i] for i in indices]
+        device_bufs = [bufs[i] for i in indices]
+        torch._foreach_lerp_(device_bufs, device_grads, 1.0 - momentum)
+        device_updates = (
+            torch._foreach_lerp(device_grads, device_bufs, momentum)
+            if nesterov
+            else device_bufs
+        )
+        for idx, update in zip(indices, device_updates):
+            updates[idx] = update
+    return updates
+
+
+def _apply_muon_bucket_update(
+    params: list[torch.Tensor],
+    ortho_wide: torch.Tensor,
+    *,
+    shape: tuple[int, int],
+    tall: bool,
+    lr: float,
+    weight_decay: float,
+    adjust_lr_fn: str | None,
+) -> None:
+    """Apply decoupled weight decay and batched orthogonalized updates in-place."""
+    ortho = ortho_wide.transpose(-2, -1) if tall else ortho_wide
+    if weight_decay != 0.0 and lr != 0.0:
+        torch._foreach_mul_(params, 1.0 - lr * weight_decay)
+    adjusted_lr = _adjust_lr(lr, adjust_lr_fn, shape)
+    torch._foreach_add_(params, list(ortho.unbind(0)), alpha=-adjusted_lr)
+
+
+class BatchedMuon(torch.optim.Muon):
+    """Shape-batched and optionally DDP-sharded Muon with checkpoint parity.
+
+    Preserves torch.optim.Muon's exact param_groups and per-parameter
+    `momentum_buffer` state dictionary schema while replacing the eager
+    per-parameter loop with shape-bucketed bmm/baddbmm Newton-Schulz. Under DDP,
+    every rank maintains local momentum buffers and shards only the batched
+    orthogonalization step across ranks via async `all_gather_into_tensor`.
+    """
+
+    def __init__(
+        self,
+        params: Any,
+        lr: float = 1e-3,
+        weight_decay: float = 0.1,
+        momentum: float = 0.95,
+        nesterov: bool = True,
+        ns_coefficients: tuple[float, float, float] = (3.4445, -4.7750, 2.0315),
+        eps: float = 1e-7,
+        ns_steps: int = 5,
+        adjust_lr_fn: str | None = None,
+        *,
+        distributed: DistributedContext | None = None,
+    ) -> None:
+        super().__init__(
+            params,
+            lr=lr,
+            weight_decay=weight_decay,
+            momentum=momentum,
+            nesterov=nesterov,
+            ns_coefficients=ns_coefficients,
+            eps=eps,
+            ns_steps=ns_steps,
+            adjust_lr_fn=adjust_lr_fn,
+        )
+        self._distributed = distributed
+
+    def _should_shard_ddp(self) -> bool:
+        return (
+            self._distributed is not None
+            and self._distributed.enabled
+            and self._distributed.world_size > 1
+            and dist.is_initialized()
+        )
+
+    @staticmethod
+    def _sorted_buckets(
+        params: list[torch.Tensor], updates: list[torch.Tensor],
+    ) -> list[tuple[tuple[int, int], list[torch.Tensor], list[torch.Tensor]]]:
+        buckets: dict[
+            tuple[tuple[int, int], torch.device, torch.dtype],
+            tuple[list[torch.Tensor], list[torch.Tensor]],
+        ] = {}
+        for param, update in zip(params, updates):
+            key = ((int(param.shape[0]), int(param.shape[1])), param.device, param.dtype)
+            entry = buckets.get(key)
+            if entry is None:
+                buckets[key] = ([param], [update])
+            else:
+                entry[0].append(param)
+                entry[1].append(update)
+        ordered = sorted(
+            buckets.items(),
+            key=lambda kv: (
+                -kv[0][0][0] * kv[0][0][1] * len(kv[1][0]),
+                kv[0][0][0],
+                kv[0][0][1],
+                str(kv[0][1]),
+                str(kv[0][2]),
+            ),
+        )
+        return [(key[0], p_list, u_list) for key, (p_list, u_list) in ordered]
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        """Performs a single optimization step."""
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+
+        use_ddp_shard = self._should_shard_ddp()
+        rank = self._distributed.rank if (use_ddp_shard and self._distributed is not None) else 0
+        world_size = (
+            self._distributed.world_size
+            if (use_ddp_shard and self._distributed is not None)
+            else 1
+        )
+
+        for group in self.param_groups:
+            params_with_grad: list[torch.Tensor] = []
+            grads: list[torch.Tensor] = []
+            muon_momentum_bufs: list[torch.Tensor] = []
+            has_complex = self._init_group(
+                group, params_with_grad, grads, muon_momentum_bufs,
+            )
+            if has_complex:
+                raise ValueError("Complex parameters are not supported")
+            if not params_with_grad:
+                continue
+
+            raw_lr = group["lr"]
+            lr = float(raw_lr.item()) if isinstance(raw_lr, torch.Tensor) else float(raw_lr)
+            weight_decay = float(group["weight_decay"])
+            momentum = float(group["momentum"])
+            nesterov = bool(group["nesterov"])
+            ns_coefficients = tuple(group["ns_coefficients"])
+            ns_steps = int(group["ns_steps"])
+            eps = float(group["eps"])
+            adjust_lr_fn = group["adjust_lr_fn"]
+
+            updates = _update_momentum_buffers(
+                params_with_grad,
+                grads,
+                muon_momentum_bufs,
+                momentum=momentum,
+                nesterov=nesterov,
+            )
+            ordered_buckets = self._sorted_buckets(params_with_grad, updates)
+
+            if not use_ddp_shard:
+                for (rows, cols), bucket_params, bucket_updates in ordered_buckets:
+                    tall = rows > cols
+                    xs = torch.stack(bucket_updates).bfloat16()
+                    if tall:
+                        xs = xs.transpose(-2, -1)
+                    ortho = _batched_newton_schulz_wide(xs, ns_coefficients, ns_steps, eps)
+                    _apply_muon_bucket_update(
+                        bucket_params,
+                        ortho,
+                        shape=(rows, cols),
+                        tall=tall,
+                        lr=lr,
+                        weight_decay=weight_decay,
+                        adjust_lr_fn=adjust_lr_fn,
+                    )
+                continue
+
+            pending: list[
+                tuple[Any, torch.Tensor, torch.Tensor, int, bool, tuple[int, int], list[torch.Tensor]]
+            ] = []
+            for (rows, cols), bucket_params, bucket_updates in ordered_buckets:
+                count = len(bucket_params)
+                per_rank = math.ceil(count / world_size)
+                start = rank * per_rank
+                end = min(start + per_rank, count)
+                local_count = max(0, end - start)
+                tall = rows > cols
+                wide_rows, wide_cols = (cols, rows) if tall else (rows, cols)
+                device = bucket_params[0].device
+
+                if local_count > 0:
+                    xs = torch.stack(bucket_updates[start:end]).bfloat16()
+                    if tall:
+                        xs = xs.transpose(-2, -1)
+                    local_ortho = _batched_newton_schulz_wide(
+                        xs, ns_coefficients, ns_steps, eps,
+                    )
+                    if local_count == per_rank:
+                        send_buf = local_ortho
+                    else:
+                        send_buf = torch.zeros(
+                            (per_rank, wide_rows, wide_cols),
+                            device=device,
+                            dtype=torch.bfloat16,
+                        )
+                        send_buf[:local_count].copy_(local_ortho)
+                else:
+                    send_buf = torch.zeros(
+                        (per_rank, wide_rows, wide_cols),
+                        device=device,
+                        dtype=torch.bfloat16,
+                    )
+
+                recv_buf = torch.empty(
+                    (world_size * per_rank, wide_rows, wide_cols),
+                    device=device,
+                    dtype=torch.bfloat16,
+                )
+                work = dist.all_gather_into_tensor(recv_buf, send_buf, async_op=True)
+                # Keep send_buf referenced alongside work until wait() completes.
+                pending.append(
+                    (work, recv_buf, send_buf, count, tall, (rows, cols), bucket_params)
+                )
+
+            for work, recv_buf, _send_buf, count, tall, shape, bucket_params in pending:
+                if work is not None:
+                    work.wait()
+                ortho = recv_buf[:count]
+                _apply_muon_bucket_update(
+                    bucket_params,
+                    ortho,
+                    shape=shape,
+                    tall=tall,
+                    lr=lr,
+                    weight_decay=weight_decay,
+                    adjust_lr_fn=adjust_lr_fn,
+                )
+        return loss
 
 
 class Optimizer:
@@ -22,7 +311,14 @@ class Optimizer:
     Gradient clearing, accumulation and clipping belong to the training loop.
     """
 
-    def __init__(self, config: OptimizerConfig, model: torch.nn.Module, *, total_steps: int):
+    def __init__(
+        self,
+        config: OptimizerConfig,
+        model: torch.nn.Module,
+        *,
+        total_steps: int,
+        distributed: DistributedContext | None = None,
+    ):
         self.config = OptimizerConfig.model_validate(
             config.to_dict(), context={"warn_unknown_config": False},
         )
@@ -43,13 +339,14 @@ class Optimizer:
         }
         if config.kind == "muon_adamw":
             muon = config.muon
-            self.optimizers["muon"] = torch.optim.Muon(
+            self.optimizers["muon"] = BatchedMuon(
                 self.parameter_groups["muon"],
                 lr=config.lr * muon.lr_multiplier,
                 weight_decay=muon.weight_decay, momentum=muon.momentum,
                 nesterov=muon.nesterov, eps=muon.eps,
                 ns_steps=muon.ns_iters, ns_coefficients=tuple(muon.ns_coefficients),
                 adjust_lr_fn=muon.adjust_lr_fn,
+                distributed=distributed,
             )
         self.schedulers = {
             name: _build_schedule(optimizer, config, total_steps)

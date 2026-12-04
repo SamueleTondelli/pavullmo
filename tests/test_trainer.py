@@ -670,6 +670,40 @@ class TrainerTests(unittest.TestCase):
             trainer.train()
         self.assertEqual(mark.call_count, 4)
 
+    def test_compiled_single_gpu_skips_grad_clone_without_accumulation(self):
+        for accum, expect_same_grad_object in ((1, True), (2, False)):
+            with self.subTest(grad_accum_steps=accum):
+                with patch("components.generic_trainer.torch.compile", side_effect=lambda model, **kwargs: model):
+                    trainer = self.trainer(self.config().with_overrides({
+                        "name": f"clone-check-{accum}",
+                        "runtime.compile_model": True,
+                        "training.grad_accum_steps": accum,
+                        "training.max_steps": 1,
+                        "optimizer.schedule.warmup_steps": 0,
+                    }))
+                captured: list[torch.Tensor] = []
+                hook = trainer.model.embeddings.weight.register_post_accumulate_grad_hook(
+                    lambda parameter: captured.append(parameter.grad)
+                )
+                self.addCleanup(hook.remove)
+                grad_at_step: list[torch.Tensor | None] = []
+                original_step = trainer.optimizer.step_optimizer
+
+                def record_step(*, nvtx: bool = False):
+                    grad_at_step.append(trainer.model.embeddings.weight.grad)
+                    original_step(nvtx=nvtx)
+
+                with patch.object(trainer.optimizer, "step_optimizer", side_effect=record_step):
+                    trainer.train()
+
+                self.assertEqual(len(captured), accum)
+                self.assertEqual(len(grad_at_step), 1)
+                if expect_same_grad_object:
+                    self.assertIs(captured[0], grad_at_step[0])
+                else:
+                    self.assertIsNot(captured[0], grad_at_step[-1])
+                    self.assertIs(captured[1], grad_at_step[0])
+
 
 @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.is_bf16_supported(), "requires BF16 CUDA")
 class TrainerCudaTests(unittest.TestCase):
@@ -684,12 +718,24 @@ class TrainerCudaTests(unittest.TestCase):
             self.root = Path(directory)
             self.artifact("train", 129)
             self.artifact("validation", 65)
-            for compiled in (False, True):
-                with self.subTest(compiled=compiled):
+            for compiled, compile_mode, grad_accum_steps in (
+                (False, "default", 2),
+                (True, "reduce-overhead", 2),
+                (True, "reduce-overhead", 1),
+            ):
+                with self.subTest(
+                    compiled=compiled,
+                    compile_mode=compile_mode,
+                    grad_accum_steps=grad_accum_steps,
+                ):
                     config = self.config("muon_adamw").with_overrides({
-                        "name": f"cuda-{compiled}", "training.max_steps": 5,
-                        "evaluation.interval_steps": 2, "optimizer.adamw.fused": True,
-                        "runtime.compile_model": compiled, "runtime.compile_mode": "reduce-overhead",
+                        "name": f"cuda-{compiled}-{grad_accum_steps}",
+                        "training.grad_accum_steps": grad_accum_steps,
+                        "training.max_steps": 5,
+                        "evaluation.interval_steps": 2,
+                        "optimizer.adamw.fused": True,
+                        "runtime.compile_model": compiled,
+                        "runtime.compile_mode": compile_mode,
                     })
                     with PretrainingTrainer(config) as baseline:
                         baseline.train()
