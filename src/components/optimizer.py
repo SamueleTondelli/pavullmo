@@ -11,6 +11,8 @@ from torch.optim.lr_scheduler import LambdaLR
 
 from config import OptimizerConfig
 
+from .profiling import nvtx_range
+
 
 class Optimizer:
     """Construct optimizers and schedules without reading process settings.
@@ -57,10 +59,11 @@ class Optimizer:
             "Configured {} for {} optimizer steps", config.kind, total_steps,
         )
 
-    def step_optimizer(self) -> None:
+    def step_optimizer(self, *, nvtx: bool = False) -> None:
         """Apply the current gradients to all assigned parameter groups."""
-        for optimizer in self.optimizers.values():
-            optimizer.step()
+        for name, optimizer in self.optimizers.items():
+            with nvtx_range(f"optimizer/{name}", enabled=nvtx):
+                optimizer.step()
 
     def step_schedule(self) -> None:
         """Advance every scheduler after the completed optimizer update."""

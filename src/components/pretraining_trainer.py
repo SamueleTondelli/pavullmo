@@ -29,6 +29,13 @@ from .checkpoint import CheckpointManager, optimizer_parameter_names
 from .data import TokenBlockDataset, TrainDataLoader, ValidationDataLoader
 from .diagnostics import gradient_group_name
 from .generic_trainer import GenericTrainer
+from .profiling import (
+    cuda_profiler_start,
+    cuda_profiler_stop,
+    nvtx_enabled,
+    nvtx_range,
+    parse_profile_step_window,
+)
 
 
 def _known_settings(value: Any) -> Any:
@@ -88,6 +95,7 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
         self.config = PretrainingConfig.model_validate(
             config.to_dict(), context={"warn_unknown_config": False},
         )
+        profile_window = parse_profile_step_window()
         # Initialize distributed context before loaders so epoch sharding and
         # the computed optimizer horizon agree across ranks.
         distributed = self._create_distributed(self.config.distributed)
@@ -150,6 +158,8 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
         self._running = False
         self._stop_requested = False
         self._epoch_loader_rng: torch.Tensor | None = None
+        self._nvtx = nvtx_enabled() and self.device.type == "cuda"
+        self._profile_window = profile_window
 
         for name, value in self.config.to_dict().items():
             if name not in TrainerConfig.model_fields:
@@ -249,83 +259,90 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
     def _update(self, iterator) -> dict[str, float]:
         """Consume one complete accumulation group and commit its progress."""
         self._at_update_boundary = False
-        self.model.zero_grad(set_to_none=True)
-        training = self.config.training
-        loss_sum = objective_sum = z_loss_sum = 0.0
-        nonfinite = 0.0
-        tokens = 0
-        for microbatch in range(training.grad_accum_steps):
-            inputs, targets = next(iterator)
-            inputs = inputs.to(self.device, non_blocking=True)
-            targets = targets.to(self.device, non_blocking=True)
-            loss_metrics: dict[str, float] = {}
-            self.forward_backward(
-                inputs, self.compute_loss,
-                loss_kwargs={"targets": targets, "metrics": loss_metrics},
-                sync_gradients=microbatch == training.grad_accum_steps - 1,
-            )
-            loss_sum += loss_metrics["loss"]
-            objective_sum += loss_metrics["objective"]
-            z_loss_sum += loss_metrics["z_loss"]
-            nonfinite += loss_metrics.get("nonfinite", 0.0)
-            tokens += targets.numel()
-            if self.config.runtime.compile_model and microbatch == 0 and not self.distributed.enabled:
-                # Compiled backward can return gradients backed by CUDA-graph
-                # storage. Own the accumulation buffers before the next replay.
-                for parameter in self.model.parameters():
-                    if parameter.grad is not None:
-                        parameter.grad = parameter.grad.clone()
+        with nvtx_range("train_step", enabled=self._nvtx):
+            self.model.zero_grad(set_to_none=True)
+            training = self.config.training
+            loss_sum = objective_sum = z_loss_sum = 0.0
+            nonfinite = 0.0
+            tokens = 0
+            for microbatch in range(training.grad_accum_steps):
+                with nvtx_range("data_h2d", enabled=self._nvtx):
+                    inputs, targets = next(iterator)
+                    inputs = inputs.to(self.device, non_blocking=True)
+                    targets = targets.to(self.device, non_blocking=True)
+                loss_metrics: dict[str, float] = {}
+                with nvtx_range("forward_backward", enabled=self._nvtx):
+                    self.forward_backward(
+                        inputs, self.compute_loss,
+                        loss_kwargs={"targets": targets, "metrics": loss_metrics},
+                        sync_gradients=microbatch == training.grad_accum_steps - 1,
+                    )
+                loss_sum += loss_metrics["loss"]
+                objective_sum += loss_metrics["objective"]
+                z_loss_sum += loss_metrics["z_loss"]
+                nonfinite += loss_metrics.get("nonfinite", 0.0)
+                tokens += targets.numel()
+                if self.config.runtime.compile_model and microbatch == 0 and not self.distributed.enabled:
+                    # Compiled backward can return gradients backed by CUDA-graph
+                    # storage. Own the accumulation buffers before the next replay.
+                    for parameter in self.model.parameters():
+                        if parameter.grad is not None:
+                            parameter.grad = parameter.grad.clone()
 
-        if self.distributed.enabled:
-            reduced = self.distributed.all_reduce_sum(torch.tensor(
-                [loss_sum, objective_sum, z_loss_sum, float(tokens), nonfinite],
-                dtype=torch.float64, device=self.device,
-            ))
-            loss_sum = reduced[0].item() / self.distributed.world_size
-            objective_sum = reduced[1].item() / self.distributed.world_size
-            z_loss_sum = reduced[2].item() / self.distributed.world_size
-            tokens = int(round(reduced[3].item()))
-            if reduced[4].item() > 0.0:
-                raise FloatingPointError(f"non-finite training objective at step {self.global_step + 1}")
+            if self.distributed.enabled:
+                with nvtx_range("ddp_metrics_allreduce", enabled=self._nvtx):
+                    reduced = self.distributed.all_reduce_sum(torch.tensor(
+                        [loss_sum, objective_sum, z_loss_sum, float(tokens), nonfinite],
+                        dtype=torch.float64, device=self.device,
+                    ))
+                    loss_sum = reduced[0].item() / self.distributed.world_size
+                    objective_sum = reduced[1].item() / self.distributed.world_size
+                    z_loss_sum = reduced[2].item() / self.distributed.world_size
+                    tokens = int(round(reduced[3].item()))
+                    if reduced[4].item() > 0.0:
+                        raise FloatingPointError(f"non-finite training objective at step {self.global_step + 1}")
 
-        next_step = self.global_step + 1
-        metrics = self._diagnostics() if (self.distributed.is_main and (
-                  next_step == 1 or next_step == self.total_steps
-                  or next_step % self.config.logging.diagnostics_interval == 0)) else {}
-        gradient_norm = torch.nn.utils.clip_grad_norm_(
-            self.model.parameters(), training.max_grad_norm, error_if_nonfinite=True,
-        ).item()
-        for name, optimizer in self.optimizer.optimizers.items():
-            for index, group in enumerate(optimizer.param_groups):
-                metrics[f"learning_rates/{name}/group_{index}"] = group["lr"]
-        metrics["train/learning_rate"] = self.optimizer.optimizers["adamw"].param_groups[0]["lr"]
-        metrics["train/norm_learning_rate"] = self.optimizer.optimizers["adamw"].param_groups[2]["lr"]
-        if "muon" in self.optimizer.optimizers:
-            metrics["train/muon_learning_rate"] = self.optimizer.optimizers["muon"].param_groups[0]["lr"]
-        self.optimizer.step_optimizer()
-        self.optimizer.step_schedule()
-        self.model.zero_grad(set_to_none=True)
-        self.global_step = next_step
-        self.next_batch += training.grad_accum_steps
-        self.tokens_seen += tokens
-        self.clipped_steps += int(gradient_norm > training.max_grad_norm)
-        self.train_loss = loss_sum / training.grad_accum_steps
-        if self.next_batch == self.optimizer_steps_per_epoch * training.grad_accum_steps:
-            self.epoch += 1
-            self.next_batch = 0
-            self._epoch_loader_rng = None
-        self._at_update_boundary = True
-        metrics.update({
-            "train/loss": self.train_loss,
-            "train/objective": objective_sum / training.grad_accum_steps,
-            "train/z_loss": z_loss_sum / training.grad_accum_steps,
-            "train/z_loss_contribution": training.z_loss_coefficient * z_loss_sum / training.grad_accum_steps,
-            "train/gradient_norm": gradient_norm,
-            "train/clip_fraction": self.clipped_steps / self.global_step,
-            "train/gradient_clipped": float(gradient_norm > training.max_grad_norm),
-            "train/tokens_seen": self.tokens_seen,
-        })
-        return metrics
+            next_step = self.global_step + 1
+            metrics = self._diagnostics() if (self.distributed.is_main and (
+                      next_step == 1 or next_step == self.total_steps
+                      or next_step % self.config.logging.diagnostics_interval == 0)) else {}
+            with nvtx_range("grad_clip", enabled=self._nvtx):
+                gradient_norm = torch.nn.utils.clip_grad_norm_(
+                    self.model.parameters(), training.max_grad_norm, error_if_nonfinite=True,
+                ).item()
+            for name, optimizer in self.optimizer.optimizers.items():
+                for index, group in enumerate(optimizer.param_groups):
+                    metrics[f"learning_rates/{name}/group_{index}"] = group["lr"]
+            metrics["train/learning_rate"] = self.optimizer.optimizers["adamw"].param_groups[0]["lr"]
+            metrics["train/norm_learning_rate"] = self.optimizer.optimizers["adamw"].param_groups[2]["lr"]
+            if "muon" in self.optimizer.optimizers:
+                metrics["train/muon_learning_rate"] = self.optimizer.optimizers["muon"].param_groups[0]["lr"]
+            with nvtx_range("optimizer_step", enabled=self._nvtx):
+                self.optimizer.step_optimizer(nvtx=self._nvtx)
+            with nvtx_range("schedule_step", enabled=self._nvtx):
+                self.optimizer.step_schedule()
+            self.model.zero_grad(set_to_none=True)
+            self.global_step = next_step
+            self.next_batch += training.grad_accum_steps
+            self.tokens_seen += tokens
+            self.clipped_steps += int(gradient_norm > training.max_grad_norm)
+            self.train_loss = loss_sum / training.grad_accum_steps
+            if self.next_batch == self.optimizer_steps_per_epoch * training.grad_accum_steps:
+                self.epoch += 1
+                self.next_batch = 0
+                self._epoch_loader_rng = None
+            self._at_update_boundary = True
+            metrics.update({
+                "train/loss": self.train_loss,
+                "train/objective": objective_sum / training.grad_accum_steps,
+                "train/z_loss": z_loss_sum / training.grad_accum_steps,
+                "train/z_loss_contribution": training.z_loss_coefficient * z_loss_sum / training.grad_accum_steps,
+                "train/gradient_norm": gradient_norm,
+                "train/clip_fraction": self.clipped_steps / self.global_step,
+                "train/gradient_clipped": float(gradient_norm > training.max_grad_norm),
+                "train/tokens_seen": self.tokens_seen,
+            })
+            return metrics
 
     @torch.no_grad()
     def validate(self) -> float:
@@ -438,6 +455,7 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
                 )
                 self._stop_requested = bool(flag.item())
 
+        profiler_active = False
         try:
             with self._stop_signals():
                 sync_stop_requested()
@@ -450,7 +468,22 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
                         started = time.perf_counter()
                     if iterator is None:
                         iterator = self._train_iterator()
+                    next_step = self.global_step + 1
+                    if (
+                        self._profile_window is not None
+                        and not profiler_active
+                        and next_step == self._profile_window[0]
+                    ):
+                        cuda_profiler_start(self.device)
+                        profiler_active = True
                     metrics = self._update(iterator)
+                    if (
+                        profiler_active
+                        and self._profile_window is not None
+                        and self.global_step >= self._profile_window[1]
+                    ):
+                        cuda_profiler_stop(self.device)
+                        profiler_active = False
                     if self.next_batch == 0:
                         iterator = None
                     if self.device.type == "cuda":
@@ -489,6 +522,9 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
             logger.exception("Training '{}' failed at step {}; resume from a saved checkpoint", self.config.name, self.global_step)
             raise
         finally:
+            if profiler_active:
+                cuda_profiler_stop(self.device)
+                profiler_active = False
             self._running = False
             self._stop_requested = False
             self.writer.flush()

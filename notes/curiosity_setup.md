@@ -298,3 +298,50 @@ sbatch -o "$HOME/logs/slurm/smoke-300m-resume-%j.out" \
 ```
 
 Verify Stage B completes step `60` without topology/RNG/cursor errors and matches Stage A's `31..60` loss trajectory.
+
+---
+
+## Phase 11 — Batch-Size Throughput Sweep & Nsight Systems Profiling
+
+### 1. 8× B300 Batch-Size Throughput Sweep
+
+Measure steady-state tokens/s and peak VRAM across per-GPU batch sizes (`16 32 64 128` by default) without leaving checkpoints behind (scratch logs go to `/raid/storage`, summary CSV to `$CURIOSITY_TEAM_DIR/results/bench_bs_sweep_<JOBID>.csv`):
+
+```bash
+cd "$HOME/pavullmo"
+sbatch -o "$HOME/logs/slurm/bs-sweep-%j.out" scripts/curiosity/bench_bs_sweep.sbatch
+```
+
+Optional 1× B300 baseline sweep (useful to separate per-GPU compute scaling from DDP communication overhead):
+
+```bash
+sbatch --gres=gpu:b300:1 --cpus-per-task=16 --export=ALL,NPROC_PER_NODE=1 \
+  -o "$HOME/logs/slurm/bs-sweep-1gpu-%j.out" scripts/curiosity/bench_bs_sweep.sbatch
+```
+
+### 2. Nsight Systems (`nsys`) Profiling on B300
+
+`PretrainingTrainer` supports opt-in NVTX ranges (`PAVULLMO_NVTX=1`) and `cudaProfilerApi` capture windows (`PAVULLMO_PROFILE_START_STEP` / `PAVULLMO_PROFILE_STOP_STEP`) so Nsight Systems records steady-state steps (default `11..15` of `16`) after `torch.compile` and warmup finish.
+
+Run a 1× B300 trace at `BATCH_SIZE=16` and at a larger batch size (e.g. `BATCH_SIZE=64`):
+
+```bash
+cd "$HOME/pavullmo"
+
+# 1x B300 trace at batch_size=16
+sbatch -o "$HOME/logs/slurm/nsys-bs16-%j.out" scripts/curiosity/profile_nsys_b300.sbatch
+
+# 1x B300 trace at batch_size=64
+sbatch --export=ALL,BATCH_SIZE=64 -o "$HOME/logs/slurm/nsys-bs64-%j.out" scripts/curiosity/profile_nsys_b300.sbatch
+```
+
+Optional 8× B300 DDP trace (captures NCCL all-reduce overlap + Muon optimizer overhead across all 8 GPUs):
+
+```bash
+sbatch --gres=gpu:b300:8 --cpus-per-task=64 --export=ALL,NPROC_PER_NODE=8,BATCH_SIZE=64 \
+  -o "$HOME/logs/slurm/nsys-ddp-bs64-%j.out" scripts/curiosity/profile_nsys_b300.sbatch
+```
+
+Reports and CLI summaries (`nvtx_sum`, `cuda_gpu_kern_sum`, `cuda_api_sum`) are saved in `$CURIOSITY_TEAM_DIR/results/profiles/`:
+- Read the CLI breakdown directly on `slogin01` via `srun` or in the SLURM job `.out` log.
+- Transfer `*.nsys-rep` locally with `scp` to inspect timelines interactively in the Nsight Systems GUI.
