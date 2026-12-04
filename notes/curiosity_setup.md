@@ -45,6 +45,7 @@ srun -A cic-hackathon -p cineca --qos=cic-team05 -N 1 -n 1 --cpus-per-task=2 --t
       mkdir -p \
         "$CURIOSITY_TEAM_DIR/datasets/raw" \
         "$CURIOSITY_TEAM_DIR/datasets/tokens" \
+        "$CURIOSITY_TEAM_DIR/tokenizers" \
         "$CURIOSITY_TEAM_DIR/runs" \
         "$CURIOSITY_TEAM_DIR/results"
       ls -la "$CURIOSITY_TEAM_DIR"
@@ -208,5 +209,92 @@ sbatch -o "$HOME/logs/slurm/ddp-test-%j.out" scripts/curiosity/test_ddp_b300.sba
 1. **Combined dataset + tokens footprint**: Under the **300 GB** `cic-team05` Lustre quota, if raw Parquet (`~60–90 GB`) plus future pre-tokenized `uint16` shards (`~85–100 GB`) leaves too little headroom for 330M/660M/1B optimizer checkpoints:
    - Either tokenize in chunks (`CHUNKS=1`, tokenize, remove raw chunk shards), or
    - Once all `uint16` token shards and `metadata.json` are built and verified, remove `$CURIOSITY_TEAM_DIR/datasets/raw/fw2-hq-filtered` (the raw dataset stays safely hosted on Hugging Face) to free ~60–90 GB for checkpoints.
-2. **Pretraining preset**: When launching runs on Curiosity, include `--extends curiosity_config` (which sets `distributed.strategy = "ddp"`) and pass `--override "runtime.dataset_dir=$CURIOSITY_TEAM_DIR/datasets/tokens;runtime.output_dir=$CURIOSITY_TEAM_DIR/runs;runtime.runs_csv=$CURIOSITY_TEAM_DIR/results/pretrain_runs.csv"`.
+2. **Pretraining preset**: When launching runs on Curiosity, include `--extends curiosity_config` (which sets `distributed.strategy = "ddp"`) and pass `--override "runtime.dataset_dir=$CURIOSITY_TEAM_DIR/datasets/tokens;runtime.output_dir=$CURIOSITY_TEAM_DIR/runs;runtime.runs_csv=$CURIOSITY_TEAM_DIR/results/pretrain_runs.csv"` (or use `scripts/curiosity/pretrain_ddp.sbatch`, which injects these paths automatically).
 3. **Off-cluster backup**: Both `$HOME` and `$CURIOSITY_TEAM_DIR` are purged without backup after the hackathon — transfer final checkpoints, `config.toml`, TensorBoard events, and `pretrain_runs.csv` via `scp` or upload to Hugging Face before access ends.
+
+---
+
+## Phase 8 — Download Chunk 2 & Train 16k SentencePiece Tokenizer
+
+*(Requires writable `$CURIOSITY_TEAM_DIR` on compute nodes and completed Phases 1–3.)*
+
+First inspect available chunks `2`–`5` (metadata only), then download all of **Chunk 2** (`~10–15 GB`, resumable to `CHUNKS=2-5` later without re-downloading verified shards), and run an offline integrity audit:
+
+```bash
+cd "$HOME/pavullmo"
+mkdir -p "$HOME/logs/slurm"
+
+# 1. Dry-run inspect chunks 2-5
+srun -A cic-hackathon -p cineca --qos=cic-team05 -N 1 -n 1 --cpus-per-task=4 --time=00:05:00 \
+  env DRY_RUN=1 CHUNKS=2-5 bash scripts/curiosity/download_fw2hq.sbatch
+
+# 2. Download full Chunk 2 (CPU-only SLURM job)
+sbatch --export=ALL,CHUNKS=2,MAX_TOTAL_GB=40 \
+  -o "$HOME/logs/slurm/download-chunk2-%j.out" scripts/curiosity/download_fw2hq.sbatch
+
+# 3. After download completes, run offline integrity audit (omit REQUIRE_FINALIZED=1 for partial chunks)
+srun -A cic-hackathon -p cineca --qos=cic-team05 -N 1 -n 1 --cpus-per-task=4 --time=00:10:00 \
+  env VERIFY_ONLY=1 CHUNKS=2 bash scripts/curiosity/download_fw2hq.sbatch
+```
+
+Once Chunk 2 is verified, train the 16k SentencePiece BPE tokenizer (`fw2hq_16k`, matching `300m_tuned_config.toml` `vocab_size = 16384`) on 1 GiB of non-validation text (`val_holdout_permille = 20` excludes the deterministic 2% validation slice):
+
+```bash
+cd "$HOME/pavullmo"
+sbatch -o "$HOME/logs/slurm/train-tok-%j.out" scripts/curiosity/train_tokenizer_fw2hq.sbatch
+```
+
+Verify in `slurm/train-tok-<JOBID>.out`:
+- `Validated .../tokenizers/fw2hq_16k/tokenizer.model: vocab_size=16384, unk=0, bos=1, eos=2, pad=3, <system>=4, <user>=5, <assistant>=6`.
+- `training_metadata.json` records `documents_skipped_val > 0`.
+
+---
+
+## Phase 9 — Tokenize Smoke Dataset (`100M` Train + `5M` Val)
+
+Convert Chunk 2 raw Parquet shards into `PretrainingTrainer`-compatible little-endian `uint16` shards (`fw2hq_smoke_train` = 100M tokens, `fw2hq_smoke_val` = 5M tokens) using the exact same `val_holdout_permille = 20` hash split:
+
+```bash
+cd "$HOME/pavullmo"
+sbatch -o "$HOME/logs/slurm/tokenize-smoke-%j.out" scripts/curiosity/tokenize_fw2hq.sbatch
+```
+
+Verify in `slurm/tokenize-smoke-<JOBID>.out`:
+- `Train artifact verified: tokens=100,000,000, blocks(seq_len=1024)=97,656, vocab_size=16384`.
+- `Validation artifact verified: tokens=5,000,000, blocks(seq_len=1024)=4,882, vocab_size=16384`.
+- Matching `sha256` reported for both train and validation tokenizers.
+
+---
+
+## Phase 10 — 8× B300 300M PyTorch DDP Smoke Test & Resume Verification
+
+Run the 2-stage DDP smoke test using `curiosity_300m_smoke_config` (`300m_tuned_config` + `curiosity_config`, `warmup_steps=10`, `max_steps=60`, `evaluation.interval_steps=20`, `checkpoint.interval_steps=30`):
+
+```bash
+cd "$HOME/pavullmo"
+
+# Stage A: Fresh 8x B300 compiled DDP run (60 optimizer steps; checkpoints at steps 30 and 60)
+sbatch -o "$HOME/logs/slurm/smoke-300m-ddp-%j.out" \
+  scripts/curiosity/pretrain_ddp.sbatch \
+  --config curiosity_300m_smoke_config \
+  --override 'name=smoke_300m_ddp;train_dataset.path=fw2hq_smoke_train;validation_dataset.path=fw2hq_smoke_val'
+```
+
+Verify Stage A in `slurm/smoke-300m-ddp-<JOBID>.out`:
+- `Model parameters: 299,505,408 total, 299,505,408 trainable` (approx. 300M GQA model).
+- `Distributed ddp initialized (backend=nccl, world_size=8)` and `TRITON_PTXAS_PATH` active.
+- Zero `NaN`/`Inf`; `train_loss` decreases smoothly over 60 steps.
+- `validation_loss` logged at steps `20`, `40`, and `60`.
+- `Completed 'smoke_300m_ddp' after 60 optimizer steps`, checkpoints `step_00000030.pt` + `step_00000060.pt` saved, and 1 row appended to `$CURIOSITY_TEAM_DIR/results/pretrain_runs.csv`.
+
+Once Stage A completes, verify full DDP `--resume` (model, optimizer/scheduler, RNG streams, and data cursor) from the intermediate step-30 checkpoint:
+
+```bash
+# Stage B: Resume 8x B300 DDP run from step_00000030.pt to step 60 under a new run name
+sbatch -o "$HOME/logs/slurm/smoke-300m-resume-%j.out" \
+  scripts/curiosity/pretrain_ddp.sbatch \
+  --resume smoke_300m_ddp/checkpoints/step_00000030.pt \
+  --override 'name=smoke_300m_ddp_resume'
+```
+
+Verify Stage B completes step `60` without topology/RNG/cursor errors and matches Stage A's `31..60` loss trajectory.

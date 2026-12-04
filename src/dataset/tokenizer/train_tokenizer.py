@@ -5,16 +5,33 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-from pathlib import Path
-from typing import Iterator
-
 import os
+from pathlib import Path
+import sys
+from typing import Iterator, Sequence
+
 os.environ.setdefault("HF_HOME", str(Path(__file__).resolve().parents[3] / "artifacts" / "cache" / "huggingface"))
 
 from datasets import load_dataset
 import pyarrow.parquet as pq
 import sentencepiece as spm
 from tqdm import tqdm
+
+try:
+    from src.dataset.tokenize_parquet import (
+        is_validation_document,
+        iter_parquet_texts,
+        list_parquet_files,
+    )
+except ModuleNotFoundError:
+    _dataset_dir = str(Path(__file__).resolve().parents[1])
+    if _dataset_dir not in sys.path:
+        sys.path.insert(0, _dataset_dir)
+    from tokenize_parquet import (
+        is_validation_document,
+        iter_parquet_texts,
+        list_parquet_files,
+    )
 
 
 DATASET = "gsarti/clean_mc4_it"
@@ -24,7 +41,7 @@ DEFAULT_MIXTURE = "balanced"
 DEFAULT_MAX_SENTENCE_LENGTH = 65_536
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--vocab-size", type=int, required=True)
     parser.add_argument(
@@ -45,6 +62,33 @@ def parse_args() -> argparse.Namespace:
         help="tokenizer-independent corpus produced by build_dataset.py --documents-only",
     )
     parser.add_argument(
+        "--parquet-dir",
+        type=Path,
+        help="directory of flat Parquet shards (e.g. fw2-hq-filtered/data)",
+    )
+    parser.add_argument(
+        "--text-column",
+        default="text",
+        help="text column name when reading --parquet-dir (default: text)",
+    )
+    parser.add_argument(
+        "--val-holdout-permille",
+        type=int,
+        default=20,
+        help="validation holdout per-mille excluded when reading --parquet-dir (default: 20)",
+    )
+    parser.add_argument(
+        "--num-threads",
+        type=int,
+        default=N_THREADS,
+        help=f"SentencePiece trainer threads (default: {N_THREADS})",
+    )
+    parser.add_argument(
+        "--max-input-files",
+        type=int,
+        help="optional cap on Parquet files read from --parquet-dir",
+    )
+    parser.add_argument(
         "--mixture",
         default=DEFAULT_MIXTURE,
         help=f"source weights from the corpus manifest (default: {DEFAULT_MIXTURE})",
@@ -58,7 +102,7 @@ def parse_args() -> argparse.Namespace:
             "default accommodates the pipeline's document chunks"
         ),
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def byte_allocations(total: int, weights: dict[str, float]) -> dict[str, int]:
@@ -152,6 +196,95 @@ def materialized_text_iterator(
         }
 
 
+def chunk_text_by_utf8_bytes(text: str, max_bytes: int) -> Iterator[str]:
+    """Split long documents cleanly within SentencePiece's UTF-8 byte sentence limit."""
+    if len(text.encode("utf-8")) <= max_bytes:
+        yield text
+        return
+
+    current_lines: list[str] = []
+    current_bytes = 0
+
+    def flush_current() -> Iterator[str]:
+        nonlocal current_lines, current_bytes
+        if current_lines:
+            yield "\n".join(current_lines)
+            current_lines = []
+            current_bytes = 0
+
+    for line in text.splitlines():
+        if not line:
+            continue
+        line_bytes = len(line.encode("utf-8"))
+        if line_bytes > max_bytes:
+            yield from flush_current()
+            raw = line.encode("utf-8")
+            pos = 0
+            while pos < len(raw):
+                end = min(pos + max_bytes, len(raw))
+                if end < len(raw):
+                    while end > pos and (raw[end] & 0xC0) == 0x80:
+                        end -= 1
+                    if end == pos:
+                        # Advance past one multi-byte character if max_bytes < 4.
+                        end = min(pos + max_bytes, len(raw))
+                piece = raw[pos:end].decode("utf-8").strip()
+                if piece:
+                    yield piece
+                pos = end
+            continue
+
+        added_bytes = line_bytes + (1 if current_lines else 0)
+        if current_lines and current_bytes + added_bytes > max_bytes:
+            yield from flush_current()
+            added_bytes = line_bytes
+        current_lines.append(line)
+        current_bytes += added_bytes
+
+    yield from flush_current()
+
+
+def parquet_text_iterator(
+    parquet_dir: Path,
+    byte_budget: int,
+    *,
+    text_column: str,
+    val_holdout_permille: int,
+    max_sentence_length: int,
+    max_input_files: int | None,
+    stats: dict[str, object],
+) -> Iterator[str]:
+    """Stream non-validation text chunks from local Parquet shards up to byte_budget."""
+    files = list_parquet_files(parquet_dir, max_input_files)
+    stats.update(
+        {
+            "bytes": 0,
+            "documents": 0,
+            "documents_skipped_val": 0,
+            "chunks": 0,
+            "val_holdout_permille": val_holdout_permille,
+            "text_column": text_column,
+            "parquet_files": [path.name for path in files],
+        }
+    )
+    for text in iter_parquet_texts(files, text_column=text_column):
+        if int(stats["bytes"]) >= byte_budget:
+            break
+        if is_validation_document(text, val_holdout_permille):
+            stats["documents_skipped_val"] = int(stats["documents_skipped_val"]) + 1
+            continue
+        stats["documents"] = int(stats["documents"]) + 1
+        for piece in chunk_text_by_utf8_bytes(text, max_sentence_length):
+            if int(stats["bytes"]) >= byte_budget:
+                break
+            stats["bytes"] = int(stats["bytes"]) + len(piece.encode("utf-8"))
+            stats["chunks"] = int(stats["chunks"]) + 1
+            yield piece
+
+    if int(stats["bytes"]) == 0:
+        raise RuntimeError(f"no training text found in {parquet_dir}")
+
+
 def progress_iterator(
     texts: Iterator[str], byte_budget: int, stats: dict[str, object]
 ) -> Iterator[str]:
@@ -175,32 +308,50 @@ def progress_iterator(
             yield text
 
 
-def main() -> None:
-    args = parse_args()
+def main(argv: Sequence[str] | None = None) -> None:
+    args = parse_args(argv)
     if (
         args.vocab_size <= 0
         or args.byte_budget <= 0
         or args.max_sentence_length <= 0
+        or args.num_threads <= 0
     ):
         raise ValueError(
-            "--vocab-size, --byte-budget, and --max-sentence-length must be positive"
+            "--vocab-size, --byte-budget, --max-sentence-length, and --num-threads must be positive"
         )
+    if args.documents_dir is not None and args.parquet_dir is not None:
+        raise ValueError("specify at most one of --documents-dir or --parquet-dir")
+    if not 0 <= args.val_holdout_permille < 1_000:
+        raise ValueError("--val-holdout-permille must be in [0, 1000)")
 
     output_dir = Path(args.model_prefix)
     output_dir.mkdir(parents=True, exist_ok=True)
     tokenizer_prefix = output_dir / "tokenizer"
     stats: dict[str, object]
-    if args.documents_dir is None:
-        stats = {"bytes": 0, "documents": 0}
-        texts = legacy_text_iterator(args.byte_budget, stats)  # type: ignore[arg-type]
-        source_description = f"{DATASET}/{VARIANT} streaming train"
-    else:
+    if args.parquet_dir is not None:
+        parquet_dir = args.parquet_dir.expanduser().resolve()
+        stats = {}
+        texts = parquet_text_iterator(
+            parquet_dir,
+            args.byte_budget,
+            text_column=args.text_column,
+            val_holdout_permille=args.val_holdout_permille,
+            max_sentence_length=args.max_sentence_length,
+            max_input_files=args.max_input_files,
+            stats=stats,
+        )
+        source_description = str(parquet_dir)
+    elif args.documents_dir is not None:
         documents_dir = args.documents_dir.resolve()
         stats = {}
         texts = materialized_text_iterator(
             documents_dir, args.byte_budget, args.mixture, stats
         )
         source_description = str(documents_dir)
+    else:
+        stats = {"bytes": 0, "documents": 0}
+        texts = legacy_text_iterator(args.byte_budget, stats)  # type: ignore[arg-type]
+        source_description = f"{DATASET}/{VARIANT} streaming train"
 
     print(
         f"Training vocab size {args.vocab_size:,} on {args.byte_budget:,} bytes "
@@ -218,7 +369,7 @@ def main() -> None:
         eos_id=2,
         pad_id=3,
         user_defined_symbols=["<system>", "<user>", "<assistant>"],
-        num_threads=N_THREADS,
+        num_threads=args.num_threads,
         max_sentence_length=args.max_sentence_length,
     )
     metadata = {

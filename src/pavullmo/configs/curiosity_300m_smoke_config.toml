@@ -1,0 +1,23 @@
+# Partial preset for 8x B300 DDP smoke tests of the ~300M GQA/Muon model on Curiosity v2.
+# Provide name, train_dataset.path, validation_dataset.path, and runtime paths via --override.
+
+extends = ["300m_tuned_config.toml", "curiosity_config.toml"]
+
+[optimizer.schedule]
+warmup_steps = 10
+
+[training]
+max_steps = 60
+
+[evaluation]
+interval_steps = 20
+steps = 16
+
+[logging]
+diagnostics_interval = 15
+throughput_interval_steps = 10
+
+[checkpoint]
+interval_steps = 30
+keep_last = 2
+save_training_state = true

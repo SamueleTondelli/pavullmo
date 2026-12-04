@@ -128,6 +128,42 @@ class OverrideTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 PretrainingConfig.load(path)  # The run name must be supplied.
 
+    def test_curiosity_300m_smoke_preset_composes_cleanly(self):
+        config = pretrain.prepare_config(
+            "curiosity_300m_smoke_config", None, {"name": "smoke"},
+        )
+        self.assertEqual(
+            (
+                config.model.n_blocks,
+                config.model.embed_dim,
+                config.model.attn_heads,
+                config.model.num_kv_heads,
+                config.model.ffn_dim,
+                config.model.seq_len,
+                config.model.vocab_size,
+                config.model.canon_layers,
+                config.model.qk_norm,
+                config.model.split_qkv_projections,
+            ),
+            (18, 768, 6, 3, 6144, 1024, 16384, False, True, True),
+        )
+        self.assertEqual(config.optimizer.kind, "muon_adamw")
+        self.assertEqual(config.optimizer.lr, 0.0015)
+        self.assertEqual(config.optimizer.schedule.kind, "wsd")
+        self.assertEqual(config.optimizer.schedule.warmup_steps, 10)
+        self.assertEqual(config.training.batch_size, 16)
+        self.assertEqual(config.training.grad_accum_steps, 1)
+        self.assertEqual(config.training.max_steps, 60)
+        self.assertEqual(config.evaluation.interval_steps, 20)
+        self.assertEqual(config.evaluation.steps, 16)
+        self.assertEqual(config.logging.diagnostics_interval, 15)
+        self.assertEqual(config.logging.throughput_interval_steps, 10)
+        self.assertEqual(config.checkpoint.interval_steps, 30)
+        self.assertEqual(config.checkpoint.keep_last, 2)
+        self.assertTrue(config.checkpoint.save_training_state)
+        self.assertEqual(config.distributed.strategy, "ddp")
+        self.assertTrue(config.runtime.compile_model)
+
 
 class LocalEntrypointTests(unittest.TestCase):
     setUp = fixtures.TrainerTests.setUp
