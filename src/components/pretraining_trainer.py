@@ -27,7 +27,16 @@ from config.serialization import dump_toml
 
 from .checkpoint import CheckpointManager, optimizer_parameter_names
 from .data import TokenBlockDataset, TrainDataLoader, ValidationDataLoader
-from .diagnostics import gradient_group_name
+from .diagnostics import (
+    all_reduce_tensors_avg,
+    compute_consecutive_cosines,
+    compute_directional_eos_metrics,
+    compute_hessian_sharpness,
+    compute_momentum_diagnostics,
+    compute_update_diagnostics,
+    gradient_group_name,
+    optimizer_name_by_parameter,
+)
 from .generic_trainer import GenericTrainer
 from .profiling import (
     cuda_profiler_start,
@@ -58,11 +67,20 @@ def _matches_training_signature(saved: Any, config: PretrainingConfig) -> bool:
     # signature. It remains checked independently through progress.total_steps.
     if isinstance(saved, dict):
         optimizer = saved.get("optimizer")
-        if isinstance(optimizer, dict) and isinstance(optimizer.get("schedule"), dict):
-            saved = {**saved, "optimizer": {
-                **optimizer, "schedule": {name: value for name, value in optimizer["schedule"].items()
-                                          if name != "total_steps"},
-            }}
+        if isinstance(optimizer, dict):
+            updated_optimizer = dict(optimizer)
+            if isinstance(optimizer.get("schedule"), dict):
+                updated_optimizer["schedule"] = {
+                    name: value
+                    for name, value in optimizer["schedule"].items()
+                    if name != "total_steps"
+                }
+            if isinstance(optimizer.get("adamw"), dict) and "decay_embeddings" not in optimizer["adamw"]:
+                updated_optimizer["adamw"] = {
+                    **optimizer["adamw"],
+                    "decay_embeddings": False,
+                }
+            saved = {**saved, "optimizer": updated_optimizer}
     # Refactor checkpoints from the MHA-only branch predate this field.
     if isinstance(saved, dict) and isinstance(saved.get("model"), dict):
         if "num_kv_heads" not in saved["model"]:
@@ -91,7 +109,7 @@ def _dataset_identity(dataset: TokenBlockDataset) -> str:
 class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
     """Own the components, training loop and mutable progress of one run."""
 
-    def __init__(self, config: PretrainingConfig):
+    def __init__(self, config: PretrainingConfig, *, _defer_run_artifacts: bool = False):
         self.config = PretrainingConfig.model_validate(
             config.to_dict(), context={"warn_unknown_config": False},
         )
@@ -140,6 +158,7 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
                 total_steps=self.total_steps,
                 seed=self.config.training.seed,
                 distributed=distributed,
+                _defer_run_artifacts=_defer_run_artifacts,
             )
         except BaseException:
             distributed.destroy()
@@ -160,6 +179,10 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
         self._epoch_loader_rng: torch.Tensor | None = None
         self._nvtx = nvtx_enabled() and self.device.type == "cuda"
         self._profile_window = profile_window
+        self._optimizer_by_param = optimizer_name_by_parameter(self.optimizer.optimizers)
+        self._prev_step_cache: dict[str, Any] | None = None
+        self._hessian_probe_batch: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._hessian_vecs: dict[str, list[torch.Tensor]] = {}
 
         for name, value in self.config.to_dict().items():
             if name not in TrainerConfig.model_fields:
@@ -256,22 +279,135 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
         metrics["nonfinite"] = (~torch.isfinite(detached_objective)).to(dtype=torch.float64)
         return objective / training.grad_accum_steps
 
+    def _is_scheduled_diag_step(self, step: int, interval: int) -> bool:
+        return bool(interval > 0 and (step == 1 or step == self.total_steps or step % interval == 0))
+
+    def _get_hessian_probe_batch(self) -> tuple[torch.Tensor, torch.Tensor]:
+        if self._hessian_probe_batch is None:
+            dataset = self.train_loader.dataset
+            batch_size = self.config.logging.hessian_probe_batch_size
+            rank = self.distributed.rank
+            n_blocks = len(dataset)
+            xs: list[torch.Tensor] = []
+            ys: list[torch.Tensor] = []
+            for index in range(batch_size):
+                x, y = dataset[(rank * batch_size + index) % n_blocks]
+                xs.append(x)
+                ys.append(y)
+            self._hessian_probe_batch = (
+                torch.stack(xs).to(self.device),
+                torch.stack(ys).to(self.device),
+            )
+        return self._hessian_probe_batch
+
+    def _evaluate_eager_batch_objective_and_grads(
+        self,
+        stashed_batches: list[tuple[torch.Tensor, torch.Tensor]],
+        *,
+        use_autograd_grad: bool,
+    ) -> tuple[float, dict[str, torch.Tensor]]:
+        """Evaluate eager objective and averaged gradients on the exact stashed step batches."""
+        trainable_named = [
+            (name, parameter) for name, parameter in self.model.named_parameters() if parameter.requires_grad
+        ]
+        trainable_params = [parameter for _, parameter in trainable_named]
+        training = self.config.training
+        grad_accum = training.grad_accum_steps
+        was_training = self.model.training
+        self.model.eval()
+        loss_sum_t = torch.zeros((), dtype=torch.float64, device=self.device)
+        try:
+            if use_autograd_grad:
+                accum_grads = [torch.zeros_like(parameter) for parameter in trainable_params]
+                for inputs, targets in stashed_batches:
+                    inputs_dev = inputs.to(self.device, non_blocking=True)
+                    targets_dev = targets.to(self.device, non_blocking=True)
+                    with torch.autocast(
+                        self.device.type, dtype=torch.bfloat16, enabled=self.device.type == "cuda",
+                    ):
+                        logits = self.model(inputs_dev)
+                        loss = F.cross_entropy(logits.flatten(0, 1), targets_dev.flatten())
+                        z_loss = (
+                            logits.float().logsumexp(dim=-1).square().mean()
+                            if training.z_loss_coefficient
+                            else loss.new_zeros(())
+                        )
+                        objective = loss + training.z_loss_coefficient * z_loss
+                    loss_sum_t = loss_sum_t + objective.detach().to(dtype=torch.float64)
+                    grads_mb = torch.autograd.grad(
+                        objective / grad_accum, trainable_params, allow_unused=True,
+                    )
+                    for acc, grad in zip(accum_grads, grads_mb):
+                        if grad is not None:
+                            acc.add_(grad.detach())
+                if self.distributed.enabled:
+                    loss_sum_t = self.distributed.all_reduce_sum(loss_sum_t)
+                all_reduce_tensors_avg(accum_grads, self.distributed)
+                avg_loss = float(loss_sum_t.item()) / (grad_accum * self.distributed.world_size)
+                return avg_loss, {name: grad for (name, _), grad in zip(trainable_named, accum_grads)}
+
+            self.model.zero_grad(set_to_none=True)
+            for inputs, targets in stashed_batches:
+                inputs_dev = inputs.to(self.device, non_blocking=True)
+                targets_dev = targets.to(self.device, non_blocking=True)
+                with torch.autocast(
+                    self.device.type, dtype=torch.bfloat16, enabled=self.device.type == "cuda",
+                ):
+                    logits = self.model(inputs_dev)
+                    loss = F.cross_entropy(logits.flatten(0, 1), targets_dev.flatten())
+                    z_loss = (
+                        logits.float().logsumexp(dim=-1).square().mean()
+                        if training.z_loss_coefficient
+                        else loss.new_zeros(())
+                    )
+                    objective = loss + training.z_loss_coefficient * z_loss
+                loss_sum_t = loss_sum_t + objective.detach().to(dtype=torch.float64)
+                (objective / grad_accum).backward()
+            if self.distributed.enabled:
+                loss_sum_t = self.distributed.all_reduce_sum(loss_sum_t)
+            grads = [
+                (parameter.grad.detach() if parameter.grad is not None else torch.zeros_like(parameter))
+                for parameter in trainable_params
+            ]
+            all_reduce_tensors_avg(grads, self.distributed)
+            avg_loss = float(loss_sum_t.item()) / (grad_accum * self.distributed.world_size)
+            return avg_loss, {name: grad for (name, _), grad in zip(trainable_named, grads)}
+        finally:
+            self.model.train(was_training)
+
     def _update(self, iterator) -> dict[str, float]:
         """Consume one complete accumulation group and commit its progress."""
         self._at_update_boundary = False
         with nvtx_range("train_step", enabled=self._nvtx):
             self.model.zero_grad(set_to_none=True)
             training = self.config.training
+            logging_cfg = self.config.logging
+            next_step = self.global_step + 1
+            run_diag = self._is_scheduled_diag_step(next_step, logging_cfg.diagnostics_interval)
+            run_eos = self._is_scheduled_diag_step(next_step, logging_cfg.eos_probe_interval)
+            run_hessian = self._is_scheduled_diag_step(next_step, logging_cfg.hessian_probe_interval)
+            need_next_prev = (
+                next_step < self.total_steps
+                and self._is_scheduled_diag_step(next_step + 1, logging_cfg.diagnostics_interval)
+            )
+            need_deltas = self.distributed.is_main and (run_diag or run_eos or need_next_prev)
+
             loss_tensors: list[torch.Tensor] = []
             objective_tensors: list[torch.Tensor] = []
             z_loss_tensors: list[torch.Tensor] = []
             nonfinite_tensors: list[torch.Tensor] = []
+            stashed_batches: list[tuple[torch.Tensor, torch.Tensor]] = []
             tokens = 0
             for microbatch in range(training.grad_accum_steps):
                 with nvtx_range("data_h2d", enabled=self._nvtx):
                     inputs, targets = next(iterator)
                     inputs = inputs.to(self.device, non_blocking=True)
                     targets = targets.to(self.device, non_blocking=True)
+                if run_eos:
+                    if training.grad_accum_steps == 1:
+                        stashed_batches.append((inputs, targets))
+                    else:
+                        stashed_batches.append((inputs.detach().cpu(), targets.detach().cpu()))
                 loss_metrics: dict[str, torch.Tensor] = {}
                 with nvtx_range("forward_backward", enabled=self._nvtx):
                     self.forward_backward(
@@ -307,10 +443,7 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
                 with nvtx_range("ddp_metrics_allreduce", enabled=self._nvtx):
                     step_stats = self.distributed.all_reduce_sum(step_stats)
 
-            next_step = self.global_step + 1
-            metrics = self._diagnostics() if (self.distributed.is_main and (
-                      next_step == 1 or next_step == self.total_steps
-                      or next_step % self.config.logging.diagnostics_interval == 0)) else {}
+            metrics = self._diagnostics() if (self.distributed.is_main and run_diag) else {}
             with nvtx_range("grad_clip", enabled=self._nvtx):
                 gradient_norm_t = torch.nn.utils.clip_grad_norm_(
                     self.model.parameters(), training.max_grad_norm, error_if_nonfinite=False,
@@ -335,6 +468,11 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
                     "The total norm of order 2.0 for gradients from `parameters` is "
                     "non-finite, so it cannot be clipped."
                 )
+            unclip_scale = (
+                (gradient_norm + 1e-6) / training.max_grad_norm
+                if gradient_norm > training.max_grad_norm
+                else 1.0
+            )
             for name, optimizer in self.optimizer.optimizers.items():
                 for index, group in enumerate(optimizer.param_groups):
                     metrics[f"learning_rates/{name}/group_{index}"] = group["lr"]
@@ -342,11 +480,139 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
             metrics["train/norm_learning_rate"] = self.optimizer.optimizers["adamw"].param_groups[2]["lr"]
             if "muon" in self.optimizer.optimizers:
                 metrics["train/muon_learning_rate"] = self.optimizer.optimizers["muon"].param_groups[0]["lr"]
+
+            before_params = (
+                {
+                    name: parameter.detach().clone()
+                    for name, parameter in self.model.named_parameters()
+                    if parameter.requires_grad
+                }
+                if need_deltas
+                else None
+            )
+            loss_before_eos = 0.0
+            g_before_eos: dict[str, torch.Tensor] | None = None
+            if run_eos and self.config.model.dropout > 0.0:
+                with nvtx_range("eos_probe_before", enabled=self._nvtx):
+                    loss_before_eos, g_before_raw = self._evaluate_eager_batch_objective_and_grads(
+                        stashed_batches, use_autograd_grad=True,
+                    )
+                    if self.distributed.is_main:
+                        g_before_eos = g_before_raw
+                    del g_before_raw
+
             with nvtx_range("optimizer_step", enabled=self._nvtx):
                 self.optimizer.step_optimizer(nvtx=self._nvtx)
+
+            trainable_named = (
+                [
+                    (name, parameter)
+                    for name, parameter in self.model.named_parameters()
+                    if parameter.requires_grad
+                ]
+                if (need_deltas or run_eos)
+                else []
+            )
+            deltas = (
+                {name: parameter.detach() - before_params[name] for name, parameter in trainable_named}
+                if before_params is not None
+                else None
+            )
+            if self.distributed.is_main and run_diag:
+                assert before_params is not None and deltas is not None
+                with nvtx_range("diagnostics_update", enabled=self._nvtx):
+                    metrics.update(compute_update_diagnostics(
+                        trainable_named,
+                        before_params=before_params,
+                        deltas=deltas,
+                        optimizer_by_param=self._optimizer_by_param,
+                        unclip_scale=unclip_scale,
+                    ))
+                    metrics.update(compute_momentum_diagnostics(
+                        self.model, self.optimizer.optimizers, self._optimizer_by_param,
+                    ))
+                    if self._prev_step_cache is not None and self._prev_step_cache["step"] == next_step - 1:
+                        curr_grads = {
+                            name: parameter.grad.detach()
+                            for name, parameter in trainable_named
+                            if parameter.grad is not None
+                        }
+                        metrics.update(compute_consecutive_cosines(
+                            self._prev_step_cache["grads"],
+                            curr_grads,
+                            self._prev_step_cache["updates"],
+                            deltas,
+                            self._optimizer_by_param,
+                            trainable_named,
+                        ))
+            if self.distributed.is_main and need_next_prev:
+                assert deltas is not None
+                self._prev_step_cache = {
+                    "step": next_step,
+                    "grads": {
+                        name: parameter.grad.detach().clone()
+                        for name, parameter in trainable_named
+                        if parameter.grad is not None
+                    },
+                    "updates": deltas,
+                }
+            else:
+                self._prev_step_cache = None
+
+            del before_params
+
+            if run_eos:
+                with nvtx_range("eos_probe", enabled=self._nvtx):
+                    if self.config.model.dropout > 0.0:
+                        loss_before = loss_before_eos
+                        g_before = g_before_eos
+                    else:
+                        loss_before = objective_sum / training.grad_accum_steps
+                        g_before = (
+                            {
+                                name: parameter.grad.detach().clone().mul_(unclip_scale)
+                                for name, parameter in trainable_named
+                                if parameter.grad is not None
+                            }
+                            if self.distributed.is_main
+                            else None
+                        )
+                    loss_after, g_after = self._evaluate_eager_batch_objective_and_grads(
+                        stashed_batches, use_autograd_grad=False,
+                    )
+                    if self.distributed.is_main:
+                        assert g_before is not None and deltas is not None
+                        metrics.update(compute_directional_eos_metrics(
+                            loss_before=loss_before,
+                            loss_after=loss_after,
+                            g_before=g_before,
+                            g_after=g_after,
+                            deltas=deltas,
+                            optimizer_by_param=self._optimizer_by_param,
+                            named_parameters=trainable_named,
+                        ))
+                    del g_before, g_after
+            del deltas, stashed_batches, g_before_eos
+
+            self.model.zero_grad(set_to_none=True)
+            if run_hessian:
+                with nvtx_range("hessian_probe", enabled=self._nvtx):
+                    hessian_metrics = compute_hessian_sharpness(
+                        self.model,
+                        self.optimizer.optimizers,
+                        self._optimizer_by_param,
+                        self._get_hessian_probe_batch(),
+                        distributed=self.distributed,
+                        power_iters=logging_cfg.hessian_power_iters,
+                        seed=training.seed,
+                        warm_vecs=self._hessian_vecs,
+                        z_loss_coefficient=training.z_loss_coefficient,
+                    )
+                    if self.distributed.is_main:
+                        metrics.update(hessian_metrics)
+
             with nvtx_range("schedule_step", enabled=self._nvtx):
                 self.optimizer.step_schedule()
-            self.model.zero_grad(set_to_none=True)
             self.global_step = next_step
             self.next_batch += training.grad_accum_steps
             self.tokens_seen += tokens
@@ -473,22 +739,24 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
             window_step = self.global_step
             window_tokens = self.tokens_seen
 
-        def sync_stop_requested() -> None:
+        def sync_stop_requested() -> bool:
             if self.distributed.enabled:
                 flag = self.distributed.all_reduce_max(
                     torch.tensor([int(self._stop_requested)], dtype=torch.int32, device=self.device)
                 )
                 self._stop_requested = bool(flag.item())
+            return self._stop_requested
 
         profiler_active = False
+        last_saved_step: int | None = None
         try:
             with self._stop_signals():
-                sync_stop_requested()
-                if (self.device.type == "cuda" and self.global_step < self.total_steps
-                        and not self._stop_requested):
+                if self.device.type == "cuda" and self.global_step < self.total_steps:
                     # Exclude component setup or checkpoint restoration from timing.
                     torch.cuda.synchronize(self.device)
-                while self.global_step < self.total_steps and not self._stop_requested:
+                while self.global_step < self.total_steps:
+                    if sync_stop_requested():
+                        break
                     if started is None:
                         started = time.perf_counter()
                     if iterator is None:
@@ -514,22 +782,37 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
                     if self.device.type == "cuda":
                         metrics["runtime/cuda_peak_allocated_bytes"] = torch.cuda.max_memory_allocated(self.device)
                     for name, value in metrics.items():
-                        self.writer.add_scalar(name, value, self.global_step)
+                        if math.isfinite(value):
+                            self.writer.add_scalar(name, value, self.global_step)
                     logger.info("step={}/{} train_loss={:.6f} gradient_norm={:.6f} lr={:.6g}",
                                 self.global_step, self.total_steps, self.train_loss,
                                 metrics["train/gradient_norm"], metrics["train/learning_rate"])
-                    sync_stop_requested()
-                    validate = (self.global_step % self.config.evaluation.interval_steps == 0
-                                or self.global_step == self.total_steps)
+                    stop_now = sync_stop_requested()
+                    validate = (
+                        self.global_step % self.config.evaluation.interval_steps == 0
+                        or self.global_step == self.total_steps
+                    )
                     interval = self.config.checkpoint.interval_steps
-                    checkpoint = interval and self.global_step % interval == 0 and self.global_step < self.total_steps
-                    if (self.global_step - window_step >= self.config.logging.throughput_interval_steps
-                            or validate or checkpoint or self._stop_requested):
+                    periodic_checkpoint = bool(
+                        interval
+                        and self.global_step % interval == 0
+                        and self.global_step < self.total_steps
+                    )
+                    if (
+                        self.global_step - window_step >= self.config.logging.throughput_interval_steps
+                        or validate
+                        or periodic_checkpoint
+                        or stop_now
+                    ):
                         log_throughput()
                     if validate:
                         self.validate()
-                    if checkpoint:
+                        stop_now = sync_stop_requested()
+                    if periodic_checkpoint and not stop_now:
                         self.save_checkpoint()
+                        last_saved_step = self.global_step
+                    if stop_now:
+                        break
                 # A stop may arrive between updates rather than during one.
                 log_throughput()
                 if self.global_step == self.total_steps:
@@ -541,7 +824,8 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
                     self.distributed.barrier()
                     logger.success("Completed '{}' after {} optimizer steps", self.config.name, self.global_step)
                 else:
-                    self.save_checkpoint()
+                    if last_saved_step != self.global_step:
+                        self.save_checkpoint()
                     logger.info("Stopped '{}' at step {}; the checkpoint can resume this run", self.config.name, self.global_step)
         except BaseException:
             logger.exception("Training '{}' failed at step {}; resume from a saved checkpoint", self.config.name, self.global_step)
@@ -745,10 +1029,13 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
         self.last_validation_step = state["progress"].get("last_validation_step", 0)
         rng = state["rng"]["ranks"][self.distributed.rank] if self.distributed.enabled else state["rng"]
         self._epoch_loader_rng = rng.get("epoch_iterator")
+        self._prev_step_cache = None
+        self._hessian_vecs.clear()
         self._at_update_boundary = True
         self._stop_requested = False
         self.train_loader.set_epoch(self.epoch, self.next_batch)
         if self.distributed.is_main:
+            self.config.save(self.run_dir / "config.toml")
             self.writer.close()
             self.writer = SummaryWriter(
                 log_dir=self.run_dir / "tensorboard", purge_step=self.global_step + 1,
@@ -802,10 +1089,10 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
             config = config.with_overrides(overrides)
         if not _matches_training_signature(payload["trainer_state"].get("training_signature"), config):
             raise ValueError("resume training settings differ from the checkpoint")
-        trainer = cls(config)
+        trainer = cls(config, _defer_run_artifacts=True)
         try:
             trainer.load_state_dict(payload["trainer_state"])
-        except Exception:
+        except BaseException:
             trainer.close()
             raise
         trainer.source_checkpoint = str(Path(path).expanduser().resolve())

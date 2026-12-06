@@ -352,6 +352,25 @@ class Optimizer:
             name: _build_schedule(optimizer, config, total_steps)
             for name, optimizer in self.optimizers.items()
         }
+        for opt_name, entries in self.parameter_groups.items():
+            for group_index, group in enumerate(entries):
+                params = group["params"]
+                param_elements = sum(p.numel() for p in params)
+                logger.info(
+                    "Optimizer {}/group_{}: {} tensors ({:,} params, weight_decay={})",
+                    opt_name,
+                    group_index,
+                    len(params),
+                    param_elements,
+                    group.get("weight_decay", 0.0),
+                )
+        if config.adamw.weight_decay > 0.0 and not self.parameter_groups["adamw"][0]["params"]:
+            logger.warning(
+                "optimizer.adamw.weight_decay={} has no target parameters (adamw/group_0 is empty: "
+                "embeddings, norms and biases use zero decay and 2D hidden matrices are owned by Muon); "
+                "set optimizer.adamw.decay_embeddings=true to decay tied embeddings.",
+                config.adamw.weight_decay,
+            )
         logger.info(
             "Configured {} for {} optimizer steps", config.kind, total_steps,
         )
@@ -387,12 +406,17 @@ def _parameter_groups(
     for name, parameter in model.named_parameters():
         if not parameter.requires_grad:
             continue
+        is_embedding = id(parameter) in embeddings or name == "embeddings.weight"
         if id(parameter) in norms or "_norm." in name or name == "norm.weight":
             norm.append(parameter)
-        elif (config.kind == "muon_adamw" and parameter.ndim == 2
-              and id(parameter) not in embeddings and name != "embeddings.weight"):
+        elif is_embedding:
+            if config.adamw.decay_embeddings:
+                decay.append(parameter)
+            else:
+                no_decay.append(parameter)
+        elif config.kind == "muon_adamw" and parameter.ndim == 2:
             muon.append(parameter)
-        elif parameter.ndim >= 2 and id(parameter) not in embeddings and name != "embeddings.weight":
+        elif parameter.ndim >= 2:
             decay.append(parameter)
         else:
             no_decay.append(parameter)

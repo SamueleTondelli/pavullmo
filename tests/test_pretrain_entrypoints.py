@@ -86,6 +86,19 @@ class OverrideTests(unittest.TestCase):
             with self.subTest(text=text), self.assertRaises(ValueError):
                 config.with_overrides(pretrain.parse_overrides([text]))
 
+    def test_multiline_cr_and_unquoted_hash_overrides_are_rejected(self):
+        for bad in (
+            "name=trial\nother=1",
+            "name=trial\rother=1",
+            "training.batch_size=16 # comment",
+            "name=foo#bar",
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                pretrain.parse_overrides([bad])
+        parsed = pretrain.parse_overrides(['name="foo#bar"', "train_dataset.path='a#b'"])
+        self.assertEqual(parsed["name"], "foo#bar")
+        self.assertEqual(parsed["train_dataset.path"], "a#b")
+
     def test_all_presets_compose_with_expected_parameters_without_data_selectors(self):
         directory = ROOT / "src/pavullmo/configs"
         architecture = {"10m": (8, 256, 4, 0, 704), "20m": (8, 384, 6, 0, 1024),
@@ -163,6 +176,44 @@ class OverrideTests(unittest.TestCase):
         self.assertTrue(config.checkpoint.save_training_state)
         self.assertEqual(config.distributed.strategy, "ddp")
         self.assertTrue(config.runtime.compile_model)
+
+    def test_curiosity_300m_eos_sweep_preset_composes_cleanly(self):
+        config = pretrain.prepare_config(
+            "curiosity_300m_eos_sweep_config", None, {"name": "eos-trial"},
+        )
+        self.assertEqual(
+            (
+                config.model.n_blocks,
+                config.model.embed_dim,
+                config.model.attn_heads,
+                config.model.num_kv_heads,
+                config.model.ffn_dim,
+                config.model.seq_len,
+                config.model.vocab_size,
+                config.model.canon_layers,
+                config.model.qk_norm,
+                config.model.split_qkv_projections,
+            ),
+            (18, 768, 6, 3, 6144, 1024, 16384, False, True, True),
+        )
+        self.assertEqual(config.optimizer.kind, "muon_adamw")
+        self.assertEqual(config.optimizer.lr, 0.004)
+        self.assertEqual(config.optimizer.adamw.weight_decay, 0.0)
+        self.assertFalse(config.optimizer.adamw.decay_embeddings)
+        self.assertEqual(config.optimizer.schedule.kind, "wsd")
+        self.assertEqual(config.optimizer.schedule.warmup_steps, 219)
+        self.assertEqual(config.training.batch_size, 128)
+        self.assertEqual(config.training.grad_accum_steps, 1)
+        self.assertEqual(config.training.max_steps, 0)
+        self.assertEqual(config.evaluation.interval_steps, 149)
+        self.assertEqual(config.evaluation.steps, 14)
+        self.assertEqual(config.logging.diagnostics_interval, 30)
+        self.assertEqual(config.logging.eos_probe_interval, 30)
+        self.assertEqual(config.logging.hessian_probe_interval, 150)
+        self.assertEqual(config.logging.hessian_power_iters, 10)
+        self.assertEqual(config.logging.hessian_probe_batch_size, 4)
+        self.assertFalse(config.checkpoint.save_training_state)
+        self.assertEqual(config.distributed.strategy, "ddp")
 
 
 class LocalEntrypointTests(unittest.TestCase):
@@ -331,8 +382,10 @@ class ModalEntrypointTests(unittest.TestCase):
                 self.assertEqual(execute.call_args.args[0].to_dict(), config.to_dict())
                 self.assertEqual(kwargs["overrides"], {})
                 self.assertEqual(set(kwargs), {"resume", "overrides", "checkpoint_saved"})
-                self.assertEqual(kwargs["checkpoint_saved"], volume.commit)
+                self.assertTrue(callable(kwargs["checkpoint_saved"]))
                 volume.commit.assert_called_once_with()
+                kwargs["checkpoint_saved"]()
+                self.assertEqual(volume.commit.call_count, 2)
 
     def test_resume_checkpoint_stays_remote_and_cli_overrides_are_forwarded(self):
         with patch.object(pretrain_modal.modal.Volume, "from_name"), patch.object(pretrain_modal, "run_training") as execute:
@@ -352,7 +405,7 @@ class ModalEntrypointTests(unittest.TestCase):
                     patch.object(pretrain_modal.modal.Volume, "from_name"), \
                     patch.object(pretrain_modal, "ensure_tensorboard", return_value="https://dashboard") as dashboard:
                 pretrain_modal.main(**source, output_volume="results")
-                dashboard.assert_called_once_with("results")
+                dashboard.assert_called_once_with("results", public=False)
 
     def test_remote_module_can_import_from_modal_root_without_local_image_operations(self):
         from importlib.util import module_from_spec, spec_from_file_location

@@ -704,6 +704,130 @@ class TrainerTests(unittest.TestCase):
                     self.assertIsNot(captured[0], grad_at_step[-1])
                     self.assertIs(captured[1], grad_at_step[0])
 
+    def test_from_checkpoint_defers_config_and_tensorboard_until_state_validates(self):
+        trainer = self.trainer(self.config().with_overrides({"training.max_steps": 4}))
+        self.update(trainer)
+        checkpoint_path = trainer.save_checkpoint()
+        trainer.close()
+
+        target_run_dir = self.root / "runs/deferred-check"
+        target_run_dir.mkdir(parents=True)
+        sentinel_config = target_run_dir / "config.toml"
+        sentinel_config.write_text('name = "sentinel"\n', encoding="utf-8")
+
+        corrupt_path = self.root / "corrupt_state.pt"
+        payload = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+        payload["trainer_state"]["progress"]["global_step"] = 999
+        torch.save(payload, corrupt_path)
+
+        with patch("components.pretraining_trainer.PretrainingTrainer.close", autospec=True, side_effect=PretrainingTrainer.close) as close_spy:
+            with self.assertRaises(ValueError):
+                PretrainingTrainer.from_checkpoint(corrupt_path, overrides={"name": "deferred-check"})
+            self.assertEqual(close_spy.call_count, 1)
+
+        self.assertEqual(sentinel_config.read_text(encoding="utf-8"), 'name = "sentinel"\n')
+        self.assertFalse((target_run_dir / "tensorboard").exists())
+
+        with patch.object(PretrainingTrainer, "load_state_dict", side_effect=KeyboardInterrupt):
+            with patch("components.pretraining_trainer.PretrainingTrainer.close", autospec=True, side_effect=PretrainingTrainer.close) as close_spy:
+                with self.assertRaises(KeyboardInterrupt):
+                    PretrainingTrainer.from_checkpoint(checkpoint_path, overrides={"name": "deferred-check"})
+                self.assertEqual(close_spy.call_count, 1)
+
+        self.assertEqual(sentinel_config.read_text(encoding="utf-8"), 'name = "sentinel"\n')
+        self.assertFalse((target_run_dir / "tensorboard").exists())
+
+    def test_diagnostics_momentum_eos_and_hessian_logging_and_resume_parity(self):
+        import math
+        from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+
+        for optimizer in ("adamw", "muon_adamw"):
+            for dropout in (0.0, 0.2):
+                with self.subTest(optimizer=optimizer, dropout=dropout):
+                    config = self.config(optimizer, "wsd").with_overrides({
+                        "name": f"eos-{optimizer}-{dropout}",
+                        "model.dropout": dropout,
+                        "model.split_qkv_projections": True,
+                        "training.max_steps": 5,
+                        "evaluation.interval_steps": 5,
+                        "checkpoint.interval_steps": 0,
+                        "logging.diagnostics_interval": 2,
+                        "logging.eos_probe_interval": 2,
+                        "logging.hessian_probe_interval": 2,
+                        "logging.hessian_power_iters": 4,
+                        "logging.hessian_probe_batch_size": 2,
+                    })
+                    baseline = self.trainer(config)
+                    baseline.train()
+                    expected = copy.deepcopy(baseline.state_dict())
+
+                    interrupted = self.trainer(config)
+                    with self.stop_at(interrupted, 2):
+                        interrupted.train()
+                    restored = self.resume(interrupted.checkpoints.latest_checkpoint)
+                    restored.train()
+                    self.assert_state_equal(expected, restored.state_dict())
+
+                    events = EventAccumulator(str(baseline.run_dir / "tensorboard"), size_guidance={"scalars": 0}).Reload()
+                    tags = set(events.Tags()["scalars"])
+                    required = {
+                        "optimizer/all/update_norm",
+                        "optimizer/all/angular_step",
+                        "optimizer/all/first_order_descent",
+                        "optimizer/adamw/update_norm",
+                        "parameter_groups/embeddings/update_norm",
+                        "parameter_groups/attention_qkv/update_norm",
+                        "momentum/adamw/exp_avg_norm",
+                        "momentum/adamw/exp_avg_sq_rms",
+                        "momentum/adamw/snr_rms",
+                        "diagnostics/consecutive_grad_cosine",
+                        "diagnostics/consecutive_update_cosine",
+                        "eos/same_batch_loss_before",
+                        "eos/same_batch_loss_after",
+                        "eos/taylor_overshoot_ratio",
+                        "eos/directional_sharpness",
+                        "eos/preconditioned_directional_sharpness",
+                        "eos/hessian_lambda_max",
+                        "eos/hessian_adamw_precond_lambda_max",
+                        "eos/adamw_aeos_threshold",
+                        "eos/adamw_precond_sharpness_ratio",
+                    }
+                    if optimizer == "muon_adamw":
+                        required |= {
+                            "optimizer/muon/angular_step",
+                            "momentum/muon/momentum_norm",
+                            "momentum/muon/grad_momentum_cosine",
+                            "momentum/muon/grad_nesterov_cosine",
+                            "momentum/muon/consecutive_update_cosine",
+                            "eos/optimizers/muon/directional_sharpness",
+                            "eos/hessian_muon_lambda_max",
+                        }
+                    self.assertTrue(required <= tags, f"Missing tags: {sorted(required - tags)}")
+                    for tag in required:
+                        vals = [e.value for e in events.Scalars(tag)]
+                        self.assertTrue(vals and all(math.isfinite(v) for v in vals), tag)
+
+    def test_older_checkpoint_without_decay_embeddings_resumes(self):
+        trainer = self.trainer(self.config("muon_adamw"))
+        self.update(trainer)
+        path = trainer.save_checkpoint()
+        payload = CheckpointManager.read(path)
+        old_config = trainer.config.to_dict()
+        old_config["optimizer"]["adamw"].pop("decay_embeddings", None)
+        payload["config_toml"] = dump_toml(old_config)
+        payload["trainer_state"]["training_signature"]["optimizer"]["adamw"].pop("decay_embeddings", None)
+        torch.save(payload, path)
+
+        self.update(trainer)
+        expected = copy.deepcopy(trainer.state_dict())
+
+        restored = self.resume(path)
+        self.assertFalse(restored.config.optimizer.adamw.decay_embeddings)
+        self.update(restored)
+        self.assert_state_equal(expected, restored.state_dict())
+        with self.assertRaisesRegex(ValueError, "training settings"):
+            self.resume(path, overrides={"optimizer.adamw.decay_embeddings": True})
+
 
 @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.is_bf16_supported(), "requires BF16 CUDA")
 class TrainerCudaTests(unittest.TestCase):

@@ -1,0 +1,38 @@
+# Partial preset for 8x B300 DDP Edge-of-Stability (EoS) LR sweeps of the ~300M model on Curiosity v2.
+# Matches the 300m_sweep training setup while enabling update, momentum, directional EoS, and Hessian probes.
+# Provide name, train_dataset.path, validation_dataset.path, and runtime paths via --override or --extends.
+
+extends = ["300m_tuned_config.toml", "curiosity_config.toml"]
+
+[optimizer]
+lr = 0.004
+
+[optimizer.adamw]
+# Without canon_layers or decay_embeddings, adamw/group_0 is empty under muon_adamw.
+weight_decay = 0.0
+
+[training]
+batch_size = 128
+grad_accum_steps = 1
+epochs = 1
+max_steps = 0
+max_grad_norm = 1.0
+z_loss_coefficient = 0.0
+seed = 42
+
+[evaluation]
+interval_steps = 149
+steps = 14
+
+[logging]
+diagnostics_interval = 30
+throughput_interval_steps = 20
+eos_probe_interval = 30
+hessian_probe_interval = 150
+hessian_power_iters = 10
+hessian_probe_batch_size = 4
+
+[checkpoint]
+interval_steps = 0
+keep_last = 1
+save_training_state = false

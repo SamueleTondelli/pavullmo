@@ -151,6 +151,43 @@ def _ddp_stop_worker(rank: int, world_size: int, port: int, config_dict: dict,
             Path(out_path).write_text(str(trainer.checkpoints.latest_checkpoint))
 
 
+def _ddp_stop_in_validate_worker(
+    rank: int, world_size: int, port: int, config_dict: dict, out_dir: str, stop_step: int,
+) -> None:
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ["RANK"] = str(rank)
+    os.environ["LOCAL_RANK"] = str(rank)
+    os.environ["WORLD_SIZE"] = str(world_size)
+    config = PretrainingConfig.from_dict(config_dict)
+    save_steps: list[int] = []
+
+    with PretrainingTrainer(config) as trainer:
+        original_validate = trainer.validate
+        original_save = trainer.save_checkpoint
+
+        def hooked_validate():
+            result = original_validate()
+            if rank == 0 and trainer.global_step == stop_step:
+                trainer.request_stop()
+            return result
+
+        def hooked_save():
+            save_steps.append(trainer.global_step)
+            return original_save()
+
+        trainer.validate = hooked_validate
+        trainer.save_checkpoint = hooked_save
+        trainer.train()
+        assert trainer.global_step == stop_step, f"rank {rank} stopped at {trainer.global_step}"
+        ckpt = trainer.checkpoints.latest_checkpoint if rank == 0 else None
+    (Path(out_dir) / f"rank_{rank}.json").write_text(json.dumps({
+        "global_step": stop_step,
+        "save_steps": save_steps,
+        "checkpoint": str(ckpt) if ckpt is not None else None,
+    }))
+
+
 def _ddp_resume_worker(rank: int, world_size: int, port: int, checkpoint_path: str, out_path: str) -> None:
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(port)
@@ -473,6 +510,109 @@ class MultiProcessDDPTests(unittest.TestCase):
         resumed_state = torch.load(resumed_out, map_location="cpu", weights_only=True)
         for name, tensor in expected_model.items():
             torch.testing.assert_close(resumed_state["model"][name], tensor, rtol=1e-5, atol=1e-6)
+
+    def test_ddp_stop_inside_validate_synchronizes_and_avoids_duplicate_save(self):
+        stop_root = self.root / "stop-in-validate"
+        _write_artifact(stop_root, "train", 257)
+        _write_artifact(stop_root, "validation", 89)
+        out_dir = stop_root / "results"
+        out_dir.mkdir(parents=True)
+
+        cfg = _base_config_dict(
+            stop_root, name="stop-val", batch_size=2, grad_accum_steps=1,
+            optimizer="adamw", dropout=0.0, max_steps=6, strategy="ddp",
+        )
+        cfg["evaluation"]["interval_steps"] = 2
+        cfg["checkpoint"]["interval_steps"] = 2
+        cfg["distributed"]["timeout_seconds"] = 15
+
+        mp.spawn(
+            _ddp_stop_in_validate_worker,
+            args=(2, _free_port(), cfg, str(out_dir), 2),
+            nprocs=2,
+            join=True,
+        )
+        for rank in (0, 1):
+            info = json.loads((out_dir / f"rank_{rank}.json").read_text())
+            self.assertEqual(info["global_step"], 2)
+            self.assertEqual(info["save_steps"], [2])
+        rank0 = json.loads((out_dir / "rank_0.json").read_text())
+        self.assertTrue(Path(rank0["checkpoint"]).is_file())
+
+    def test_stop_on_checkpoint_interval_during_update_saves_once(self):
+        stop_root = self.root / "stop-interval-update"
+        _write_artifact(stop_root, "train", 257)
+        _write_artifact(stop_root, "validation", 89)
+        cfg = _base_config_dict(
+            stop_root, name="stop-update-interval", batch_size=4, grad_accum_steps=1,
+            optimizer="adamw", dropout=0.0, max_steps=6, strategy="none",
+        )
+        cfg["evaluation"]["interval_steps"] = 2
+        cfg["checkpoint"]["interval_steps"] = 2
+
+        with patch("components.generic_trainer._select_device", return_value=torch.device("cpu")):
+            with PretrainingTrainer(PretrainingConfig.from_dict(cfg)) as trainer:
+                original_update = trainer._update
+                original_save = trainer.save_checkpoint
+                save_steps: list[int] = []
+
+                def hooked_update(iterator):
+                    metrics = original_update(iterator)
+                    if trainer.global_step == 2:
+                        trainer.request_stop()
+                    return metrics
+
+                def hooked_save():
+                    save_steps.append(trainer.global_step)
+                    return original_save()
+
+                trainer._update = hooked_update
+                trainer.save_checkpoint = hooked_save
+                trainer.train()
+                self.assertEqual(trainer.global_step, 2)
+                self.assertEqual(save_steps, [2])
+                self.assertTrue(trainer.checkpoints.latest_checkpoint.is_file())
+
+    def test_ddp_eos_momentum_and_hessian_probes_sync_across_ranks(self):
+        import math
+        from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+
+        ddp_root = self.root / "ddp-eos-probes"
+        _write_artifact(ddp_root, "train", 257)
+        _write_artifact(ddp_root, "validation", 89)
+        cfg = _base_config_dict(
+            ddp_root, name="ddp-eos", batch_size=2, grad_accum_steps=1,
+            optimizer="muon_adamw", dropout=0.0, max_steps=4, strategy="ddp",
+        )
+        cfg["logging"].update({
+            "diagnostics_interval": 2,
+            "eos_probe_interval": 2,
+            "hessian_probe_interval": 2,
+            "hessian_power_iters": 4,
+            "hessian_probe_batch_size": 2,
+        })
+        out_path = str(ddp_root / "rank0.pt")
+        mp.spawn(
+            _ddp_parity_worker,
+            args=(2, _free_port(), cfg, out_path),
+            nprocs=2,
+            join=True,
+        )
+        events = EventAccumulator(str(ddp_root / "runs/ddp-eos/tensorboard"), size_guidance={"scalars": 0}).Reload()
+        tags = set(events.Tags()["scalars"])
+        for tag in (
+            "optimizer/muon/angular_step",
+            "momentum/muon/grad_momentum_cosine",
+            "diagnostics/consecutive_grad_cosine",
+            "eos/taylor_overshoot_ratio",
+            "eos/optimizers/muon/directional_sharpness",
+            "eos/hessian_lambda_max",
+            "eos/hessian_muon_lambda_max",
+            "eos/hessian_adamw_precond_lambda_max",
+        ):
+            self.assertIn(tag, tags)
+            vals = [e.value for e in events.Scalars(tag)]
+            self.assertTrue(vals and all(math.isfinite(v) for v in vals), tag)
 
 
 def _ddp_cuda_nccl_worker(rank: int, world_size: int, port: int, config_dict: dict, out_path: str) -> None:

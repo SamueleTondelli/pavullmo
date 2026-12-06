@@ -53,6 +53,7 @@ class AdamWConfig(Config):
     eps: float = Field(default=1e-8, gt=0)
     weight_decay: float = Field(default=1e-5, ge=0)
     fused: bool = True
+    decay_embeddings: bool = False
 
 
 class MuonConfig(Config):
@@ -151,6 +152,16 @@ class LoggingConfig(Config):
     tensorboard_flush_secs: int = Field(default=5, gt=0)
     diagnostics_interval: int = Field(default=100, gt=0)
     throughput_interval_steps: int = Field(default=20, gt=0)
+    eos_probe_interval: int = Field(
+        default=0, ge=0, description="Zero disables same-batch directional EoS probe."
+    )
+    hessian_probe_interval: int = Field(
+        default=0,
+        ge=0,
+        description="Zero disables periodic power-iteration Hessian sharpness probe.",
+    )
+    hessian_power_iters: int = Field(default=10, gt=0)
+    hessian_probe_batch_size: int = Field(default=4, gt=0)
 
 
 class CheckpointConfig(Config):
