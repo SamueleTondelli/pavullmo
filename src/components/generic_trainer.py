@@ -60,6 +60,7 @@ class GenericTrainer[ConfigT: TrainerConfig]:
         total_steps: int,
         seed: int,
         distributed: DistributedContext | None = None,
+        _defer_run_artifacts: bool = False,
     ):
         self.config = type(config).model_validate(
             config.to_dict(),
@@ -151,7 +152,7 @@ class GenericTrainer[ConfigT: TrainerConfig]:
             self.checkpoints = CheckpointManager(
                 self.config.checkpoint, self.run_dir / "checkpoints"
             )
-            if self.distributed.is_main:
+            if self.distributed.is_main and not _defer_run_artifacts:
                 self.config.save(self.run_dir / "config.toml")
                 self.writer: SummaryWriter | NullSummaryWriter = SummaryWriter(
                     log_dir=self.run_dir / "tensorboard",
