@@ -39,6 +39,23 @@ export REPO_DIR
 
 # shellcheck disable=SC1091
 source "$REPO_DIR/scripts/curiosity/common.sh"
+if ! declare -F detect_allocated_gpus >/dev/null 2>&1; then
+    detect_allocated_gpus() {
+        local count=""
+        if command -v nvidia-smi >/dev/null 2>&1; then
+            count="$(nvidia-smi -L 2>/dev/null | grep -c '^GPU ' || true)"
+            if [[ "$count" =~ ^[1-9][0-9]*$ ]]; then
+                printf '%s\n' "$count"
+                return 0
+            fi
+        fi
+        if [[ "${SLURM_GPUS_ON_NODE:-}" =~ ([1-9][0-9]*)$ ]]; then
+            printf '%s\n' "${BASH_REMATCH[1]}"
+            return 0
+        fi
+        printf '1\n'
+    }
+fi
 require_compute_node
 resolve_team_dir_optional
 setup_job_scratch
