@@ -84,18 +84,17 @@ cleanup_job_scratch() {
 
 setup_job_scratch() {
     local job_tag="${SLURM_JOB_ID:-$$}"
+    local safe_user="${USER:-$(id -un)}"
     JOB_SCRATCH_MANAGED_BY_US=0
 
     if [[ -n "${SLURM_JOB_ID:-}" && -d "/raid/${SLURM_JOB_ID}" && -w "/raid/${SLURM_JOB_ID}" ]]; then
         JOB_SCRATCH="/raid/${SLURM_JOB_ID}"
     elif [[ -d "/raid/storage" && -w "/raid/storage" ]]; then
-        JOB_SCRATCH="/raid/storage/${USER}-${job_tag}"
-        mkdir -p "$JOB_SCRATCH"
+        JOB_SCRATCH="$(mktemp -d "/raid/storage/${safe_user}-${job_tag}-XXXXXX")"
         chmod 700 "$JOB_SCRATCH"
         JOB_SCRATCH_MANAGED_BY_US=1
     else
-        JOB_SCRATCH="/tmp/${USER}-${job_tag}"
-        mkdir -p "$JOB_SCRATCH"
+        JOB_SCRATCH="$(mktemp -d "/tmp/${safe_user}-${job_tag}-XXXXXX")"
         chmod 700 "$JOB_SCRATCH"
         JOB_SCRATCH_MANAGED_BY_US=1
     fi
@@ -175,4 +174,20 @@ ensure_hf_token_file() {
         echo "ERROR: HF token file is empty: $token_file" >&2
         return 1
     fi
+}
+
+detect_allocated_gpus() {
+    local count=""
+    if command -v nvidia-smi >/dev/null 2>&1; then
+        count="$(nvidia-smi -L 2>/dev/null | grep -c '^GPU ' || true)"
+        if [[ "$count" =~ ^[1-9][0-9]*$ ]]; then
+            printf '%s\n' "$count"
+            return 0
+        fi
+    fi
+    if [[ "${SLURM_GPUS_ON_NODE:-}" =~ ([1-9][0-9]*)$ ]]; then
+        printf '%s\n' "${BASH_REMATCH[1]}"
+        return 0
+    fi
+    printf '1\n'
 }

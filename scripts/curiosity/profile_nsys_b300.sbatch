@@ -5,7 +5,7 @@
 #SBATCH --qos=cic-team05
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=16
+#SBATCH --cpus-per-task=8
 #SBATCH --gres=gpu:b300:1
 #SBATCH --time=00:20:00
 #SBATCH --output=slurm-nsys-%j.out
@@ -16,9 +16,13 @@
 # Submit 1-GPU trace at a larger batch size (e.g. BATCH_SIZE=64):
 #   sbatch --export=ALL,BATCH_SIZE=64 -o "$HOME/logs/slurm/nsys-bs64-%j.out" scripts/curiosity/profile_nsys_b300.sbatch
 #
-# Submit 8-GPU DDP trace:
-#   sbatch --gres=gpu:b300:8 --cpus-per-task=64 --export=ALL,NPROC_PER_NODE=8,BATCH_SIZE=64 \
-#     -o "$HOME/logs/slurm/nsys-ddp-%j.out" scripts/curiosity/profile_nsys_b300.sbatch
+# Submit 4-GPU DDP trace (auto-detects 4 GPUs; leaves 4 GPUs free on a shared node):
+#   sbatch --gres=gpu:b300:4 --cpus-per-task=32 --export=ALL,BATCH_SIZE=64 \
+#     -o "$HOME/logs/slurm/nsys-ddp4-%j.out" scripts/curiosity/profile_nsys_b300.sbatch
+#
+# Submit 8-GPU full-node DDP trace (when the whole node is free):
+#   sbatch --gres=gpu:b300:8 --cpus-per-task=64 --export=ALL,BATCH_SIZE=64 \
+#     -o "$HOME/logs/slurm/nsys-ddp8-%j.out" scripts/curiosity/profile_nsys_b300.sbatch
 
 set -euo pipefail
 
@@ -66,14 +70,34 @@ TRAIN_DATASET="${TRAIN_DATASET:-fw2hq_smoke_train}"
 VAL_DATASET="${VAL_DATASET:-fw2hq_smoke_val}"
 BATCH_SIZE="${BATCH_SIZE:-16}"
 GRAD_ACCUM_STEPS="${GRAD_ACCUM_STEPS:-1}"
-NPROC_PER_NODE="${NPROC_PER_NODE:-1}"
+ALLOCATED_GPUS="$(detect_allocated_gpus)"
+NPROC_PER_NODE="${NPROC_PER_NODE:-$ALLOCATED_GPUS}"
 PROFILE_STEPS="${PROFILE_STEPS:-16}"
 PROFILE_START_STEP="${PROFILE_START_STEP:-11}"
 PROFILE_STOP_STEP="${PROFILE_STOP_STEP:-15}"
 WARMUP_STEPS="${WARMUP_STEPS:-5}"
 COMPILE_MODEL="${COMPILE_MODEL:-true}"
 NSYS_TRACE="${NSYS_TRACE:-cuda,nvtx,osrt}"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 
+for numeric_var in ALLOCATED_GPUS NPROC_PER_NODE BATCH_SIZE GRAD_ACCUM_STEPS PROFILE_STEPS PROFILE_START_STEP PROFILE_STOP_STEP OMP_NUM_THREADS; do
+    if [[ ! "${!numeric_var}" =~ ^[1-9][0-9]*$ ]]; then
+        echo "ERROR: ${numeric_var} (${!numeric_var}) must be a positive integer." >&2
+        exit 2
+    fi
+done
+if [[ ! "$WARMUP_STEPS" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: WARMUP_STEPS ($WARMUP_STEPS) must be a non-negative integer." >&2
+    exit 2
+fi
+if [[ "$COMPILE_MODEL" != "true" && "$COMPILE_MODEL" != "false" ]]; then
+    echo "ERROR: COMPILE_MODEL ($COMPILE_MODEL) must be 'true' or 'false'." >&2
+    exit 2
+fi
+if (( NPROC_PER_NODE < 1 || NPROC_PER_NODE > ALLOCATED_GPUS )); then
+    echo "ERROR: NPROC_PER_NODE ($NPROC_PER_NODE) must be within 1..$ALLOCATED_GPUS allocated GPUs." >&2
+    exit 2
+fi
 if (( WARMUP_STEPS >= PROFILE_STEPS )); then
     echo "ERROR: WARMUP_STEPS ($WARMUP_STEPS) must be < PROFILE_STEPS ($PROFILE_STEPS)." >&2
     exit 2
@@ -83,7 +107,6 @@ if (( PROFILE_START_STEP < 1 || PROFILE_STOP_STEP < PROFILE_START_STEP || PROFIL
     exit 2
 fi
 
-export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 export TORCH_NCCL_ASYNC_ERROR_HANDLING=1
 export NSYS_TMPDIR="$TMPDIR"
 export PAVULLMO_NVTX=1
@@ -97,6 +120,21 @@ else
     STRATEGY="${DISTRIBUTED_STRATEGY:-ddp}"
     LAUNCHER=("$TORCHRUN_BIN" --standalone "--nproc_per_node=$NPROC_PER_NODE" "$REPO_DIR/src/pavullmo/pretrain.py")
 fi
+if [[ "$STRATEGY" != "none" && "$STRATEGY" != "ddp" ]]; then
+    echo "ERROR: DISTRIBUTED_STRATEGY ($STRATEGY) must be 'none' or 'ddp'." >&2
+    exit 2
+fi
+
+toml_quote() {
+    local val="$1"
+    if [[ "$val" == *$'\n'* || "$val" == *$'\r'* ]]; then
+        echo "ERROR: Override value cannot contain newlines." >&2
+        exit 2
+    fi
+    val="${val//\\/\\\\}"
+    val="${val//\"/\\\"}"
+    printf '"%s"' "$val"
+}
 
 RUN_TAG="${RUN_TAG:-nsys_300m_ngpu${NPROC_PER_NODE}_bs${BATCH_SIZE}_job${SLURM_JOB_ID:-local}}"
 PROFILE_RUN_OUTPUT="$JOB_SCRATCH/profile_runs"
@@ -107,15 +145,26 @@ NSYS_OUT_DIR="$CURIOSITY_TEAM_DIR/results/profiles"
 
 mkdir -p "$PROFILE_RUN_OUTPUT" "$NSYS_SCRATCH_DIR" "$NSYS_OUT_DIR"
 
-OVERRIDES="name=${RUN_TAG};train_dataset.path=${TRAIN_DATASET};validation_dataset.path=${VAL_DATASET}"
-OVERRIDES="${OVERRIDES};runtime.dataset_dir=${CURIOSITY_TEAM_DIR}/datasets/tokens"
-OVERRIDES="${OVERRIDES};runtime.output_dir=${PROFILE_RUN_OUTPUT};runtime.runs_csv=${PROFILE_RUNS_CSV}"
-OVERRIDES="${OVERRIDES};training.batch_size=${BATCH_SIZE};training.grad_accum_steps=${GRAD_ACCUM_STEPS}"
-OVERRIDES="${OVERRIDES};training.max_steps=${PROFILE_STEPS};optimizer.schedule.warmup_steps=${WARMUP_STEPS}"
-OVERRIDES="${OVERRIDES};checkpoint.interval_steps=0;checkpoint.save_training_state=false"
-OVERRIDES="${OVERRIDES};evaluation.interval_steps=${PROFILE_STEPS};evaluation.steps=4"
-OVERRIDES="${OVERRIDES};logging.diagnostics_interval=${PROFILE_STEPS};logging.throughput_interval_steps=5"
-OVERRIDES="${OVERRIDES};runtime.compile_model=${COMPILE_MODEL};distributed.strategy=${STRATEGY}"
+OVERRIDE_ARGS=(
+    --override "name=$(toml_quote "$RUN_TAG")"
+    --override "train_dataset.path=$(toml_quote "$TRAIN_DATASET")"
+    --override "validation_dataset.path=$(toml_quote "$VAL_DATASET")"
+    --override "runtime.dataset_dir=$(toml_quote "${CURIOSITY_TEAM_DIR}/datasets/tokens")"
+    --override "runtime.output_dir=$(toml_quote "${PROFILE_RUN_OUTPUT}")"
+    --override "runtime.runs_csv=$(toml_quote "${PROFILE_RUNS_CSV}")"
+    --override "training.batch_size=${BATCH_SIZE}"
+    --override "training.grad_accum_steps=${GRAD_ACCUM_STEPS}"
+    --override "training.max_steps=${PROFILE_STEPS}"
+    --override "optimizer.schedule.warmup_steps=${WARMUP_STEPS}"
+    --override "checkpoint.interval_steps=0"
+    --override "checkpoint.save_training_state=false"
+    --override "evaluation.interval_steps=${PROFILE_STEPS}"
+    --override "evaluation.steps=4"
+    --override "logging.diagnostics_interval=${PROFILE_STEPS}"
+    --override "logging.throughput_interval_steps=5"
+    --override "runtime.compile_model=${COMPILE_MODEL}"
+    --override "distributed.strategy=$(toml_quote "$STRATEGY")"
+)
 
 echo "=== CURIOSITY NSIGHT SYSTEMS PROFILING ==="
 echo "Host:              $(hostname -s)"
@@ -136,7 +185,7 @@ nsys profile \
     --cpuctxsw=none \
     --force-overwrite=true \
     --output="$NSYS_SCRATCH_PREFIX" \
-    "${LAUNCHER[@]}" --config "$CONFIG" --override "$OVERRIDES"
+    "${LAUNCHER[@]}" --config "$CONFIG" "${OVERRIDE_ARGS[@]}"
 
 REP_PATH="${NSYS_SCRATCH_PREFIX}.nsys-rep"
 if [[ ! -f "$REP_PATH" ]]; then

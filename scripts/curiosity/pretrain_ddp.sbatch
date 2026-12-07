@@ -56,14 +56,26 @@ if [[ $# -eq 0 ]]; then
     exit 2
 fi
 
+PYTHON_BIN="${PYTHON_BIN:-$REPO_DIR/.venv/bin/python}"
 TORCHRUN_BIN="${TORCHRUN_BIN:-$REPO_DIR/.venv/bin/torchrun}"
-if [[ ! -x "$TORCHRUN_BIN" ]]; then
-    echo "ERROR: torchrun not found at $TORCHRUN_BIN. Run setup_env.sbatch first." >&2
+if [[ ! -x "$PYTHON_BIN" || ! -x "$TORCHRUN_BIN" ]]; then
+    echo "ERROR: python/torchrun not found under $REPO_DIR/.venv. Run setup_env.sbatch first." >&2
     exit 1
 fi
 
-NPROC_PER_NODE="${NPROC_PER_NODE:-8}"
+ALLOCATED_GPUS="$(detect_allocated_gpus)"
+NPROC_PER_NODE="${NPROC_PER_NODE:-$ALLOCATED_GPUS}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
+for numeric_var in ALLOCATED_GPUS NPROC_PER_NODE OMP_NUM_THREADS; do
+    if [[ ! "${!numeric_var}" =~ ^[1-9][0-9]*$ ]]; then
+        echo "ERROR: ${numeric_var} (${!numeric_var}) must be a positive integer." >&2
+        exit 2
+    fi
+done
+if (( NPROC_PER_NODE < 1 || NPROC_PER_NODE > ALLOCATED_GPUS )); then
+    echo "ERROR: NPROC_PER_NODE ($NPROC_PER_NODE) must be within 1..$ALLOCATED_GPUS allocated GPUs." >&2
+    exit 2
+fi
 export TORCH_NCCL_ASYNC_ERROR_HANDLING=1
 
 mkdir -p "$CURIOSITY_TEAM_DIR/runs" "$CURIOSITY_TEAM_DIR/results"
@@ -83,18 +95,36 @@ resolve_resume_arg() {
 }
 
 FORWARDED_ARGS=()
+HAS_CONFIG=0
+HAS_RESUME=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --config)
+            if [[ $# -lt 2 ]]; then
+                echo "ERROR: --config requires a preset or path argument." >&2
+                exit 2
+            fi
+            HAS_CONFIG=1
+            FORWARDED_ARGS+=("--config" "$2")
+            shift 2
+            ;;
+        --config=*)
+            HAS_CONFIG=1
+            FORWARDED_ARGS+=("$1")
+            shift
+            ;;
         --resume)
             if [[ $# -lt 2 ]]; then
                 echo "ERROR: --resume requires a checkpoint path argument." >&2
                 exit 2
             fi
+            HAS_RESUME=1
             FORWARDED_ARGS+=("--resume" "$(resolve_resume_arg "$2")")
             shift 2
             ;;
         --resume=*)
             val="${1#--resume=}"
+            HAS_RESUME=1
             FORWARDED_ARGS+=("--resume=$(resolve_resume_arg "$val")")
             shift
             ;;
@@ -105,7 +135,30 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-DEFAULT_RUNTIME_OVERRIDES="runtime.dataset_dir=$CURIOSITY_TEAM_DIR/datasets/tokens;runtime.output_dir=$CURIOSITY_TEAM_DIR/runs;runtime.runs_csv=$CURIOSITY_TEAM_DIR/results/pretrain_runs.csv"
+CMD=("$TORCHRUN_BIN" --standalone "--nproc_per_node=$NPROC_PER_NODE" "$REPO_DIR/src/pavullmo/pretrain.py")
+if [[ "$HAS_CONFIG" -eq 1 && "$HAS_RESUME" -eq 0 ]]; then
+    CURIOSITY_RUNTIME_PRESET="$JOB_SCRATCH/curiosity_runtime.toml"
+    CURIOSITY_TEAM_DIR="$CURIOSITY_TEAM_DIR" \
+    CURIOSITY_RUNTIME_PRESET="$CURIOSITY_RUNTIME_PRESET" \
+        "$PYTHON_BIN" - <<'PY'
+import json
+import os
+from pathlib import Path
+
+team_dir = os.environ["CURIOSITY_TEAM_DIR"]
+preset = Path(os.environ["CURIOSITY_RUNTIME_PRESET"])
+preset.parent.mkdir(parents=True, exist_ok=True)
+preset.write_text(
+    "[runtime]\n"
+    f"dataset_dir = {json.dumps(f'{team_dir}/datasets/tokens')}\n"
+    f"output_dir = {json.dumps(f'{team_dir}/runs')}\n"
+    f"runs_csv = {json.dumps(f'{team_dir}/results/pretrain_runs.csv')}\n",
+    encoding="utf-8",
+)
+PY
+    CMD+=(--extends "$CURIOSITY_RUNTIME_PRESET")
+fi
+CMD+=("${FORWARDED_ARGS[@]}")
 
 echo "=== CURIOSITY DDP PRETRAINING ==="
 echo "Host:              $(hostname -s)"
@@ -114,9 +167,9 @@ echo "OMP_NUM_THREADS:   $OMP_NUM_THREADS"
 echo "TRITON_PTXAS_PATH: ${TRITON_PTXAS_PATH:-<bundled>}"
 echo "Team dir:          $CURIOSITY_TEAM_DIR"
 nvidia-smi -L
-printf 'Command: %q' "$TORCHRUN_BIN" --standalone "--nproc_per_node=$NPROC_PER_NODE" \
-    "$REPO_DIR/src/pavullmo/pretrain.py" --override "$DEFAULT_RUNTIME_OVERRIDES" "${FORWARDED_ARGS[@]}"
-echo
+printf 'Command:'
+printf ' %q' "${CMD[@]}"
+printf '\n'
 
 TORCHRUN_PID=""
 forward_signal() {
@@ -129,10 +182,7 @@ forward_signal() {
 trap 'forward_signal TERM' TERM
 trap 'forward_signal INT' INT
 
-"$TORCHRUN_BIN" --standalone --nproc_per_node="$NPROC_PER_NODE" \
-    "$REPO_DIR/src/pavullmo/pretrain.py" \
-    --override "$DEFAULT_RUNTIME_OVERRIDES" \
-    "${FORWARDED_ARGS[@]}" &
+"${CMD[@]}" &
 TORCHRUN_PID=$!
 
 set +e

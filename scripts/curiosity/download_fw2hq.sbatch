@@ -64,6 +64,10 @@ if [[ -z "${OUTPUT_DIR:-}" ]]; then
     fi
 fi
 HF_REVISION="${HF_REVISION:-main}"
+HF_TOKEN_FILE_EXPLICIT=0
+if [[ -n "${HF_TOKEN_FILE:-}" ]]; then
+    HF_TOKEN_FILE_EXPLICIT=1
+fi
 HF_TOKEN_FILE="${HF_TOKEN_FILE:-$HOME/.secrets/hf_token}"
 WORKERS="${WORKERS:-2}"
 MAX_TOTAL_GB="${MAX_TOTAL_GB:-140}"
@@ -84,7 +88,13 @@ cmd=(
     --min-free-gb "$MIN_FREE_GB"
 )
 
-if [[ -f "$HF_TOKEN_FILE" ]]; then
+if [[ "$HF_TOKEN_FILE_EXPLICIT" == "1" ]]; then
+    if [[ ! -f "$HF_TOKEN_FILE" ]]; then
+        echo "ERROR: Explicit HF_TOKEN_FILE does not exist: $HF_TOKEN_FILE" >&2
+        exit 1
+    fi
+    cmd+=(--token-file "$HF_TOKEN_FILE")
+elif [[ -z "${HF_TOKEN:-}" && -z "${HUGGING_FACE_HUB_TOKEN:-}" && -f "$HF_TOKEN_FILE" ]]; then
     cmd+=(--token-file "$HF_TOKEN_FILE")
 fi
 if [[ -n "$MAX_TOTAL_GB" ]]; then

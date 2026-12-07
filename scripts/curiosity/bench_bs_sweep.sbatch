@@ -5,22 +5,24 @@
 #SBATCH --qos=cic-team05
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=64
-#SBATCH --gres=gpu:b300:8
+#SBATCH --cpus-per-task=32
+#SBATCH --gres=gpu:b300:4
 #SBATCH --time=00:30:00
 #SBATCH --output=slurm-bs-sweep-%j.out
 
-# Submit 8-GPU DDP sweep from ~/pavullmo:
-#   mkdir -p "$HOME/logs/slurm" && sbatch -o "$HOME/logs/slurm/bs-sweep-%j.out" scripts/curiosity/bench_bs_sweep.sbatch
+# Submit 4-GPU DDP sweep (default, leaves 4 GPUs free on a shared 8-GPU node):
+#   mkdir -p "$HOME/logs/slurm" && sbatch -o "$HOME/logs/slurm/bs-sweep-4gpu-%j.out" scripts/curiosity/bench_bs_sweep.sbatch
 #
 # Submit 1-GPU baseline sweep:
-#   sbatch --gres=gpu:b300:1 --cpus-per-task=16 --export=ALL,NPROC_PER_NODE=1 \
-#     -o "$HOME/logs/slurm/bs-sweep-1gpu-%j.out" scripts/curiosity/bench_bs_sweep.sbatch
+#   sbatch --gres=gpu:b300:1 --cpus-per-task=8 -o "$HOME/logs/slurm/bs-sweep-1gpu-%j.out" scripts/curiosity/bench_bs_sweep.sbatch
+#
+# Submit 8-GPU full-node DDP sweep (when the whole node is free):
+#   sbatch --gres=gpu:b300:8 --cpus-per-task=64 -o "$HOME/logs/slurm/bs-sweep-8gpu-%j.out" scripts/curiosity/bench_bs_sweep.sbatch
 #
 # Optional overrides via --export=ALL,...:
 #   CONFIG=curiosity_300m_smoke_config TRAIN_DATASET=fw2hq_smoke_train VAL_DATASET=fw2hq_smoke_val
 #   BATCH_SIZES="16 32 64 128" GRAD_ACCUM_STEPS=1 BENCH_STEPS=25 WARMUP_STEPS=5
-#   THROUGHPUT_INTERVAL=5 NPROC_PER_NODE=8 COMPILE_MODEL=true SEQ_LEN_OVERRIDE=
+#   THROUGHPUT_INTERVAL=5 NPROC_PER_NODE=4 COMPILE_MODEL=true SEQ_LEN_OVERRIDE=
 
 set -euo pipefail
 
@@ -63,11 +65,35 @@ GRAD_ACCUM_STEPS="${GRAD_ACCUM_STEPS:-1}"
 BENCH_STEPS="${BENCH_STEPS:-25}"
 WARMUP_STEPS="${WARMUP_STEPS:-5}"
 THROUGHPUT_INTERVAL="${THROUGHPUT_INTERVAL:-5}"
-NPROC_PER_NODE="${NPROC_PER_NODE:-8}"
+ALLOCATED_GPUS="$(detect_allocated_gpus)"
+NPROC_PER_NODE="${NPROC_PER_NODE:-$ALLOCATED_GPUS}"
 COMPILE_MODEL="${COMPILE_MODEL:-true}"
 SEQ_LEN_OVERRIDE="${SEQ_LEN_OVERRIDE:-}"
-
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
+
+for numeric_var in ALLOCATED_GPUS NPROC_PER_NODE GRAD_ACCUM_STEPS BENCH_STEPS THROUGHPUT_INTERVAL OMP_NUM_THREADS; do
+    if [[ ! "${!numeric_var}" =~ ^[1-9][0-9]*$ ]]; then
+        echo "ERROR: ${numeric_var} (${!numeric_var}) must be a positive integer." >&2
+        exit 2
+    fi
+done
+if (( NPROC_PER_NODE < 1 || NPROC_PER_NODE > ALLOCATED_GPUS )); then
+    echo "ERROR: NPROC_PER_NODE ($NPROC_PER_NODE) must be within 1..$ALLOCATED_GPUS allocated GPUs." >&2
+    exit 2
+fi
+if [[ ! "$WARMUP_STEPS" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: WARMUP_STEPS ($WARMUP_STEPS) must be a non-negative integer." >&2
+    exit 2
+fi
+if [[ -n "$SEQ_LEN_OVERRIDE" && ! "$SEQ_LEN_OVERRIDE" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: SEQ_LEN_OVERRIDE ($SEQ_LEN_OVERRIDE) must be a positive integer." >&2
+    exit 2
+fi
+if [[ "$COMPILE_MODEL" != "true" && "$COMPILE_MODEL" != "false" ]]; then
+    echo "ERROR: COMPILE_MODEL ($COMPILE_MODEL) must be 'true' or 'false'." >&2
+    exit 2
+fi
+
 export TORCH_NCCL_ASYNC_ERROR_HANDLING=1
 
 if [[ "$NPROC_PER_NODE" -eq 1 ]]; then
@@ -77,12 +103,41 @@ else
     STRATEGY="${DISTRIBUTED_STRATEGY:-ddp}"
     LAUNCHER=("$TORCHRUN_BIN" --standalone "--nproc_per_node=$NPROC_PER_NODE" "$REPO_DIR/src/pavullmo/pretrain.py")
 fi
+if [[ "$STRATEGY" != "none" && "$STRATEGY" != "ddp" ]]; then
+    echo "ERROR: DISTRIBUTED_STRATEGY ($STRATEGY) must be 'none' or 'ddp'." >&2
+    exit 2
+fi
+
+toml_quote() {
+    local val="$1"
+    if [[ "$val" == *$'\n'* || "$val" == *$'\r'* ]]; then
+        echo "ERROR: Override value cannot contain newlines." >&2
+        exit 2
+    fi
+    val="${val//\\/\\\\}"
+    val="${val//\"/\\\"}"
+    printf '"%s"' "$val"
+}
 
 BENCH_ROOT="$JOB_SCRATCH/bench_runs"
 BENCH_RUNS_CSV="$BENCH_ROOT/bench_internal_runs.csv"
 mkdir -p "$BENCH_ROOT" "$CURIOSITY_TEAM_DIR/results"
 
-NORMALIZED_BATCH_SIZES="$(printf '%s' "$BATCH_SIZES" | tr ',' ' ')"
+IFS=$', \t\n' read -r -a RAW_BATCH_SIZES <<< "$BATCH_SIZES"
+VALID_BATCH_SIZES=()
+for bs_item in "${RAW_BATCH_SIZES[@]}"; do
+    [[ -z "$bs_item" ]] && continue
+    if [[ ! "$bs_item" =~ ^[1-9][0-9]*$ ]]; then
+        echo "ERROR: Invalid batch size entry '$bs_item' in BATCH_SIZES='$BATCH_SIZES'; expected positive integers." >&2
+        exit 2
+    fi
+    VALID_BATCH_SIZES+=("$bs_item")
+done
+if (( ${#VALID_BATCH_SIZES[@]} == 0 )); then
+    echo "ERROR: BATCH_SIZES must contain at least one positive integer." >&2
+    exit 2
+fi
+NORMALIZED_BATCH_SIZES="${VALID_BATCH_SIZES[*]}"
 
 echo "=== CURIOSITY BATCH-SIZE THROUGHPUT SWEEP ==="
 echo "Host:              $(hostname -s)"
@@ -95,25 +150,36 @@ echo "compile_model:     $COMPILE_MODEL"
 echo "TRITON_PTXAS_PATH: ${TRITON_PTXAS_PATH:-<bundled>}"
 nvidia-smi -L
 
-for bs in $NORMALIZED_BATCH_SIZES; do
+for bs in "${VALID_BATCH_SIZES[@]}"; do
     run_name="bs_${bs}"
-    overrides="name=${run_name};train_dataset.path=${TRAIN_DATASET};validation_dataset.path=${VAL_DATASET}"
-    overrides="${overrides};runtime.dataset_dir=${CURIOSITY_TEAM_DIR}/datasets/tokens"
-    overrides="${overrides};runtime.output_dir=${BENCH_ROOT};runtime.runs_csv=${BENCH_RUNS_CSV}"
-    overrides="${overrides};training.batch_size=${bs};training.grad_accum_steps=${GRAD_ACCUM_STEPS}"
-    overrides="${overrides};training.max_steps=${BENCH_STEPS};optimizer.schedule.warmup_steps=${WARMUP_STEPS}"
-    overrides="${overrides};checkpoint.interval_steps=0;checkpoint.save_training_state=false"
-    overrides="${overrides};evaluation.interval_steps=${BENCH_STEPS};evaluation.steps=8"
-    overrides="${overrides};logging.diagnostics_interval=${BENCH_STEPS};logging.throughput_interval_steps=${THROUGHPUT_INTERVAL}"
-    overrides="${overrides};runtime.compile_model=${COMPILE_MODEL};distributed.strategy=${STRATEGY}"
+    OVERRIDE_ARGS=(
+        --override "name=$(toml_quote "$run_name")"
+        --override "train_dataset.path=$(toml_quote "$TRAIN_DATASET")"
+        --override "validation_dataset.path=$(toml_quote "$VAL_DATASET")"
+        --override "runtime.dataset_dir=$(toml_quote "${CURIOSITY_TEAM_DIR}/datasets/tokens")"
+        --override "runtime.output_dir=$(toml_quote "${BENCH_ROOT}")"
+        --override "runtime.runs_csv=$(toml_quote "${BENCH_RUNS_CSV}")"
+        --override "training.batch_size=${bs}"
+        --override "training.grad_accum_steps=${GRAD_ACCUM_STEPS}"
+        --override "training.max_steps=${BENCH_STEPS}"
+        --override "optimizer.schedule.warmup_steps=${WARMUP_STEPS}"
+        --override "checkpoint.interval_steps=0"
+        --override "checkpoint.save_training_state=false"
+        --override "evaluation.interval_steps=${BENCH_STEPS}"
+        --override "evaluation.steps=8"
+        --override "logging.diagnostics_interval=${BENCH_STEPS}"
+        --override "logging.throughput_interval_steps=${THROUGHPUT_INTERVAL}"
+        --override "runtime.compile_model=${COMPILE_MODEL}"
+        --override "distributed.strategy=$(toml_quote "$STRATEGY")"
+    )
     if [[ -n "$SEQ_LEN_OVERRIDE" ]]; then
-        overrides="${overrides};model.seq_len=${SEQ_LEN_OVERRIDE}"
+        OVERRIDE_ARGS+=(--override "model.seq_len=${SEQ_LEN_OVERRIDE}")
     fi
 
     echo
     echo "--- Running sweep batch_size=${bs} (${NPROC_PER_NODE} GPUs, grad_accum=${GRAD_ACCUM_STEPS}) ---"
     set +e
-    "${LAUNCHER[@]}" --config "$CONFIG" --override "$overrides"
+    "${LAUNCHER[@]}" --config "$CONFIG" "${OVERRIDE_ARGS[@]}"
     rc=$?
     set -e
     printf '%s\n' "$rc" > "$BENCH_ROOT/status_${bs}.txt"
@@ -121,7 +187,7 @@ for bs in $NORMALIZED_BATCH_SIZES; do
     echo "--- Finished batch_size=${bs} with exit code ${rc} ---"
 done
 
-SUMMARY_CSV="$CURIOSITY_TEAM_DIR/results/bench_bs_sweep_${SLURM_JOB_ID:-local}.csv"
+SUMMARY_CSV="$CURIOSITY_TEAM_DIR/results/bench_bs_sweep_ngpu${NPROC_PER_NODE}_${SLURM_JOB_ID:-local}.csv"
 
 BENCH_ROOT="$BENCH_ROOT" \
 BATCH_LIST="$NORMALIZED_BATCH_SIZES" \
@@ -207,9 +273,22 @@ for bs in batch_sizes:
         }
     )
 
+FIELDNAMES = [
+    "batch_size_per_gpu",
+    "nproc",
+    "grad_accum_steps",
+    "seq_len",
+    "global_tokens_per_step",
+    "median_tok_per_s",
+    "max_tok_per_s",
+    "per_gpu_tok_per_s",
+    "ms_per_step",
+    "peak_vram_gib",
+    "status",
+]
 summary_csv.parent.mkdir(parents=True, exist_ok=True)
 with summary_csv.open("w", encoding="utf-8", newline="") as handle:
-    writer = csv.DictWriter(handle, fieldnames=list(rows[0].keys()))
+    writer = csv.DictWriter(handle, fieldnames=FIELDNAMES)
     writer.writeheader()
     writer.writerows(rows)
 
