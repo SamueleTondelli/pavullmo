@@ -1,13 +1,12 @@
 """Inspect every next-token logit and choose generation tokens in a local browser.
 
-Run: uv run python src/evaluation/inspect_logits.py MODEL.pt tokenizer.model
+Run: uv run python src/evaluation/inspect_logits.py MODEL_DIR tokenizer.model
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import sys
 from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -15,9 +14,7 @@ from pathlib import Path
 import sentencepiece as spm
 import torch
 
-
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "pavullmo"))
-from generate import load_model
+from pavullmo.generate import load_model
 
 
 PAGE = """<!doctype html>
@@ -181,12 +178,21 @@ moreButton.addEventListener('click', showMore);
 """.encode("utf-8")
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("model", type=Path, help="path to the model checkpoint")
+    parser.add_argument(
+        "model_dir",
+        type=Path,
+        help="saved run or migrated model directory",
+    )
     parser.add_argument("tokenizer", type=Path, help="path to the tokenizer model")
+    parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        help="specific checkpoint, absolute or relative to the model directory",
+    )
     parser.add_argument("--port", type=int, default=8000, help="localhost port (default: 8000)")
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def make_handler(model, tokenizer, device, vocab_size, sequence_length):
@@ -202,7 +208,7 @@ def make_handler(model, tokenizer, device, vocab_size, sequence_length):
         def send_json(self, code: int, value: dict) -> None:
             self.send_bytes(
                 code,
-                json.dumps(value, ensure_ascii=False).encode("utf-8"),
+                json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8"),
                 "application/json; charset=utf-8",
             )
 
@@ -269,6 +275,8 @@ def make_handler(model, tokenizer, device, vocab_size, sequence_length):
                     with torch.inference_mode(), autocast:
                         input_ids = torch.tensor(token_ids, dtype=torch.long, device=device)[None, :]
                         logits = model(input_ids)[0, -1].float().cpu()
+                    if not torch.isfinite(logits).all():
+                        raise ValueError("model produced non-finite logits")
                     scores = logits.tolist()
                     ranked_ids = torch.argsort(logits, descending=True).tolist()
                     result.update(
@@ -289,7 +297,9 @@ def main() -> None:
     args = parse_args()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     tokenizer = spm.SentencePieceProcessor(model_file=str(args.tokenizer))
-    model, vocab_size, sequence_length = load_model(args.model, device)
+    model, vocab_size, sequence_length = load_model(
+        args.model_dir, device, checkpoint=args.checkpoint
+    )
     if tokenizer.vocab_size() != vocab_size:
         raise ValueError(
             f"tokenizer vocabulary size {tokenizer.vocab_size()} does not match "
@@ -302,7 +312,7 @@ def main() -> None:
         ("127.0.0.1", args.port),
         make_handler(model, tokenizer, device, vocab_size, sequence_length),
     )
-    print(f"Loaded {args.model} on {device}.")
+    print(f"Loaded {args.model_dir} on {device}.")
     print(f"Open http://127.0.0.1:{server.server_port}/ (Ctrl-C to stop)", flush=True)
     try:
         server.serve_forever()

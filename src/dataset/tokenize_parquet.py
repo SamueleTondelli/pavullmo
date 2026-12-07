@@ -120,17 +120,23 @@ def _init_worker(tokenizer_path: str) -> None:
     _WORKER_TOKENIZER = tokenizer
 
 
-def _encode_batch(items: list[tuple[str, str]]) -> list[tuple[str, list[int]]]:
+def _encode_batch(items: list[tuple[str, str]]) -> list[tuple[str, list[int], int]]:
     if _WORKER_TOKENIZER is None:
         raise RuntimeError("worker tokenizer is not initialized")
     tokenizer = _WORKER_TOKENIZER
-    return [(split, encode_document(tokenizer, text)) for split, text in items]
+    return [
+        (split, encode_document(tokenizer, text), len(text.encode("utf-8")))
+        for split, text in items
+    ]
 
 
 def _encode_batch_local(
     tokenizer: spm.SentencePieceProcessor, items: list[tuple[str, str]]
-) -> list[tuple[str, list[int]]]:
-    return [(split, encode_document(tokenizer, text)) for split, text in items]
+) -> list[tuple[str, list[int], int]]:
+    return [
+        (split, encode_document(tokenizer, text), len(text.encode("utf-8")))
+        for split, text in items
+    ]
 
 
 def _cleanup_builder(builder: ArtifactBuilder | None) -> None:
@@ -209,26 +215,39 @@ def tokenize_parquet(
 
         train_docs_written = 0
         val_docs_written = 0
+        train_source_bytes = 0
+        val_source_bytes = 0
         train_ends_at_boundary = True
         val_ends_at_boundary = True
         scanned_files: list[str] = []
 
-        def consume_encoded(encoded_items: list[tuple[str, list[int]]]) -> bool:
+        def consume_encoded(encoded_items: list[tuple[str, list[int], int]]) -> bool:
             nonlocal train_remaining, val_remaining, train_done, val_done
             nonlocal train_docs_written, val_docs_written
+            nonlocal train_source_bytes, val_source_bytes
             nonlocal train_ends_at_boundary, val_ends_at_boundary
 
-            for split, tokens in encoded_items:
+            for split, tokens, text_bytes in encoded_items:
                 if split == "train":
                     if train_done:
                         continue
                     if train_remaining is None:
                         train_builder.writer.write(tokens)
+                        train_source_bytes += text_bytes
                         train_docs_written += 1
                         train_ends_at_boundary = True
                     else:
                         take = min(train_remaining, len(tokens))
                         train_builder.writer.write(tokens[:take])
+                        train_source_bytes += (
+                            text_bytes
+                            if take >= len(tokens)
+                            else (
+                                len(tokenizer.decode(list(tokens[1:take])).encode("utf-8"))
+                                if take > 1
+                                else 0
+                            )
+                        )
                         train_remaining -= take
                         train_docs_written += 1
                         if train_remaining == 0:
@@ -239,6 +258,15 @@ def tokenize_parquet(
                         continue
                     take = min(val_remaining, len(tokens))
                     val_builder.writer.write(tokens[:take])
+                    val_source_bytes += (
+                        text_bytes
+                        if take >= len(tokens)
+                        else (
+                            len(tokenizer.decode(list(tokens[1:take])).encode("utf-8"))
+                            if take > 1
+                            else 0
+                        )
+                    )
                     val_remaining -= take
                     val_docs_written += 1
                     if val_remaining == 0:
@@ -263,7 +291,7 @@ def tokenize_parquet(
                 if train_done and val_done:
                     break
                 scanned_files.append(path.name)
-                pending: deque[Future[list[tuple[str, list[int]]]]] = deque()
+                pending: deque[Future[list[tuple[str, list[int], int]]]] = deque()
                 batch: list[tuple[str, str]] = []
 
                 for text in iter_parquet_file_texts(path, text_column=text_column):
@@ -367,6 +395,7 @@ def tokenize_parquet(
                 "split": "train",
                 "target_token_count": train_tokens if train_tokens > 0 else actual_train,
                 "documents_written": train_docs_written,
+                "source_text_byte_count": train_source_bytes,
                 "ends_at_document_boundary": train_ends_at_boundary,
             }
         )
@@ -390,6 +419,7 @@ def tokenize_parquet(
                     "split": "validation",
                     "target_token_count": val_tokens,
                     "documents_written": val_docs_written,
+                    "source_text_byte_count": val_source_bytes,
                     "ends_at_document_boundary": val_ends_at_boundary,
                 }
             )

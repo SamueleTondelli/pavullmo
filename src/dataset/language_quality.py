@@ -5,8 +5,11 @@ from collections import Counter
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import random
+import shutil
+import tempfile
 
 import pyarrow.parquet as pq
 
@@ -57,6 +60,25 @@ def measure(text: str, metadata: dict, threshold: float = .95) -> dict:
                 would_pass=counts['italian']/len(text) >= threshold, pages=pages)
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f'.{path.name}.',
+        suffix='.tmp',
+        dir=str(path.parent),
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def sha256(path):
     h = hashlib.sha256()
     with Path(path).open('rb') as f:
@@ -69,11 +91,19 @@ def run(input_path, output_dir, count=3, seed=42, threshold=.95, exclude_report=
     if count <= 0:
         raise ValueError('count must be positive')
     input_path, output_dir = Path(input_path), Path(output_dir)
+    input_digest = sha256(input_path)
+    source_manifest = None
+    companion = input_path.with_name('sample.json')
+    if companion.exists():
+        source_manifest = json.loads(companion.read_text())
+        expected = source_manifest.get('hashes', {}).get(input_path.name)
+        if expected and expected != input_digest:
+            raise ValueError('Input hash does not match the sampling manifest')
     parquet = pq.ParquetFile(input_path)
     excluded = []
     if exclude_report is not None:
         previous = json.loads(Path(exclude_report).read_text())
-        if previous['input_sha256'] != sha256(input_path):
+        if previous['input_sha256'] != input_digest:
             raise ValueError('Previous report belongs to a different input sample')
         excluded = sorted(set(previous.get('excluded_rows', []) + previous['selected_rows']))
     eligible = [i for i in range(parquet.metadata.num_rows) if i not in excluded]
@@ -120,19 +150,14 @@ def run(input_path, output_dir, count=3, seed=42, threshold=.95, exclude_report=
             annotated += [result['error']]
         (output_dir / f'document_{index}_pages.txt').write_text('\n'.join(annotated), encoding='utf-8')
     manifest = dict(mode='audit_only', threshold=threshold, seed=seed, input=str(input_path.resolve()),
-                    input_sha256=sha256(input_path), input_rows=parquet.metadata.num_rows,
+                    input_sha256=input_digest, input_rows=parquet.metadata.num_rows,
                     selected_rows=indices, excluded_rows=excluded,
                     previous_report_sha256=sha256(exclude_report) if exclude_report else None,
                     script_sha256=sha256(__file__), results=results)
-    companion = input_path.with_name('sample.json')
-    if companion.exists():
-        source_manifest = json.loads(companion.read_text())
-        expected = source_manifest.get('hashes', {}).get(input_path.name)
-        if expected and expected != manifest['input_sha256']:
-            raise ValueError('Input hash does not match the sampling manifest')
+    if source_manifest is not None:
         manifest['sampling_provenance'] = source_manifest
-    (output_dir / 'report.json').write_text(json.dumps(manifest, indent=2, ensure_ascii=False)+'\n')
-    (output_dir / 'report.md').write_text('\n'.join(lines)+'\n')
+    _atomic_write_text(output_dir / 'report.json', json.dumps(manifest, indent=2, ensure_ascii=False)+'\n')
+    _atomic_write_text(output_dir / 'report.md', '\n'.join(lines)+'\n')
     print('\n'.join(lines))
     return manifest
 
@@ -154,7 +179,7 @@ def prepare_lid(directory):
                            cache_dir=str(directory / 'cache'))
     lock = dict(repo='cis-lmu/glotlid', revision=revision, filename='model_v3.bin',
                 path=str(Path(path).resolve()), sha256=sha256(path))
-    lock_path.write_text(json.dumps(lock, indent=2)+'\n')
+    _atomic_write_text(lock_path, json.dumps(lock, indent=2)+'\n')
     return lock
 
 
@@ -335,39 +360,47 @@ def sample_pdfs(output_dir, count=100, seed=1729, buffer=32, revision=None):
     import pyarrow as pa
     if min(count,buffer) <= 0:
         raise ValueError('count and buffer must be positive')
-    directory = Path(output_dir)
-    if directory.exists():
-        raise FileExistsError(directory)
+    directory = Path(output_dir).resolve()
+    temporary = directory.with_name(f'.{directory.name}.tmp')
+    if directory.exists() or temporary.exists():
+        raise FileExistsError(directory if directory.exists() else temporary)
     repo = 'HuggingFaceFW/finepdfs-edu'
     revision = HfApi().dataset_info(repo,revision=revision or 'main').sha
     stream = load_dataset(repo,'ita_Latn',split='train',revision=revision,streaming=True).shuffle(seed=seed,buffer_size=buffer)
-    directory.mkdir(parents=True)
+    published = False
     schema=pa.schema([('document_id',pa.string()),('text',pa.string()),('metadata_json',pa.string())])
     seen = 0
     iterator = iter(stream)
     try:
-        with pq.ParquetWriter(directory/'sample.parquet',schema) as writer:
-            for _ in range(count):
-                try:
-                    row=next(iterator)
-                except StopIteration:
-                    break
-                text=row.get('text') or ''
-                item=dict(document_id=str(row.get('id')),text=text,
-                          metadata_json=json.dumps({k:v for k,v in row.items() if k!='text'},default=str))
-                writer.write_table(pa.Table.from_pylist([item],schema=schema))
-                seen+=1
-                if seen % 10 == 0:
-                    print(f'Saved {seen}/{count} PDF documents',flush=True)
+        temporary.mkdir(parents=True)
+        try:
+            with pq.ParquetWriter(temporary/'sample.parquet',schema) as writer:
+                for _ in range(count):
+                    try:
+                        row=next(iterator)
+                    except StopIteration:
+                        break
+                    text=row.get('text') or ''
+                    item=dict(document_id=str(row.get('id')),text=text,
+                              metadata_json=json.dumps({k:v for k,v in row.items() if k!='text'},default=str))
+                    writer.write_table(pa.Table.from_pylist([item],schema=schema))
+                    seen+=1
+                    if seen % 10 == 0:
+                        print(f'Saved {seen}/{count} PDF documents',flush=True)
+        finally:
+            close=getattr(iterator,'close',None)
+            if close: close()
+        if seen != count:
+            raise ValueError(f'Source exhausted after {seen}/{count} documents')
+        manifest=dict(dataset=repo,config='ita_Latn',split='train',revision=revision,rows=seen,
+                      seed=seed,buffer=buffer,method='unfiltered seeded shuffled stream prefix; not globally uniform',
+                      hashes={'sample.parquet':sha256(temporary/'sample.parquet')})
+        _atomic_write_text(temporary/'sample.json', json.dumps(manifest,indent=2)+'\n')
+        temporary.rename(directory)
+        published = True
     finally:
-        close=getattr(iterator,'close',None)
-        if close: close()
-    if seen != count:
-        raise ValueError(f'Source exhausted after {seen}/{count} documents')
-    manifest=dict(dataset=repo,config='ita_Latn',split='train',revision=revision,rows=seen,
-                  seed=seed,buffer=buffer,method='unfiltered seeded shuffled stream prefix; not globally uniform',
-                  hashes={'sample.parquet':sha256(directory/'sample.parquet')})
-    (directory/'sample.json').write_text(json.dumps(manifest,indent=2)+'\n')
+        if not published:
+            shutil.rmtree(temporary, ignore_errors=True)
 
 
 def audit_main(argv):

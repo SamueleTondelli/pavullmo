@@ -189,6 +189,8 @@ class TokenizeParquetTests(unittest.TestCase):
             self.assertNotIn("fixed_evaluation_sample", meta_1)
             self.assertEqual(meta_1["shards"], meta_2["shards"])
             self.assertEqual(meta_1["documents_written"], meta_2["documents_written"])
+            self.assertGreater(meta_1["source_text_byte_count"], 0)
+            self.assertEqual(meta_1["source_text_byte_count"], meta_2["source_text_byte_count"])
             for shard in meta_1["shards"]:
                 self.assertEqual(
                     (out_w1 / split_name / shard["file"]).read_bytes(),

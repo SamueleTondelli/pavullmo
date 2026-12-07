@@ -9,17 +9,7 @@ import json
 import math
 import os
 from pathlib import Path
-import tempfile
-from typing import Callable
-
-if "MPLCONFIGDIR" not in os.environ:
-    config_root = Path(
-        os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")
-    )
-    if not os.access(config_root, os.W_OK):
-        os.environ["MPLCONFIGDIR"] = str(
-            Path(tempfile.gettempdir()) / f"pavullmo-matplotlib-{os.getuid()}"
-        )
+from typing import Any, Callable
 
 import matplotlib.pyplot as plt
 from matplotlib.colors import LogNorm
@@ -51,6 +41,7 @@ class ScalingData:
     validation_loss: np.ndarray
     parameter_reference: float
     token_reference: float
+    flops_per_token: np.ndarray | None = None
 
     @property
     def normalized_parameters(self) -> np.ndarray:
@@ -70,7 +61,7 @@ class LawFit:
     mape: float
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Fit Skaling and Chinchilla laws for one tokenizer and plot the "
@@ -160,7 +151,83 @@ def parse_args() -> argparse.Namespace:
             f"(default: {DEFAULT_DATASET_DIR})"
         ),
     )
-    return parser.parse_args()
+    parser.add_argument(
+        "--validation-dir",
+        type=Path,
+        help=(
+            "Explicit validation artifact directory used by --plot-bpb "
+            "(overrides --dataset-dir / validation_<tokenizer>)"
+        ),
+    )
+    parser.add_argument(
+        "--source-bytes",
+        type=int,
+        help=(
+            "Explicit validation source UTF-8 byte count for --plot-bpb when "
+            "metadata.json predates source_text_byte_count"
+        ),
+    )
+    parser.add_argument(
+        "--bootstrap",
+        type=int,
+        default=0,
+        help="Optional bootstrap resamples for parameter confidence intervals (default: 0)",
+    )
+    parser.add_argument(
+        "--leave-largest-out",
+        action="store_true",
+        help="Evaluate extrapolation error by holding out the highest-compute tier",
+    )
+    parser.add_argument(
+        "--isoflops",
+        action="store_true",
+        help="Group points into empirical IsoFLOPs buckets and fit quadratic optima",
+    )
+    return parser.parse_args(argv)
+
+
+def exact_flops_breakdown(config: Any) -> dict[str, int]:
+    """Compute forward+backward FLOPs/token (3x forward MACs) for a DecoderTransformer config.
+
+    Includes:
+    - Transformer linear GEMMs: 6 * n_blocks * (attn_proj + ffn_proj)
+    - Causal self-attention QK^T + AV (half-triangle forward, 3x fwd+bwd): 6 * n_blocks * seq_len * d
+    - Tied output-head logits GEMM: 6 * vocab_size * d
+    - Optional Canon depthwise convolutions: 6 * n_blocks * kernel_size * width_sum
+    """
+    n_blocks = int(config.n_blocks)
+    embed_dim = int(config.embed_dim)
+    attn_heads = int(config.attn_heads)
+    kv_heads = int(getattr(config, "num_kv_heads", 0) or attn_heads)
+    head_dim = embed_dim // attn_heads
+    kv_dim = kv_heads * head_dim
+    ffn_dim = int(config.ffn_dim)
+    seq_len = int(config.seq_len)
+    vocab_size = int(config.vocab_size)
+
+    attn_proj = embed_dim * (embed_dim + 2 * kv_dim) + embed_dim * embed_dim
+    ffn_proj = 3 * embed_dim * ffn_dim
+    linear_block_flops = 6 * n_blocks * (attn_proj + ffn_proj)
+    head_flops = 6 * vocab_size * embed_dim
+    attention_flops = 6 * n_blocks * seq_len * embed_dim
+    canon_flops = 0
+    if bool(getattr(config, "canon_layers", False)):
+        kernel = int(getattr(config, "canon_kernel_size", 4))
+        canon_width = 2 * embed_dim + (embed_dim + 2 * kv_dim) + 2 * ffn_dim
+        canon_flops = 6 * n_blocks * kernel * canon_width
+    total_flops = linear_block_flops + head_flops + attention_flops + canon_flops
+    return {
+        "linear_block_flops_per_token": linear_block_flops,
+        "head_flops_per_token": head_flops,
+        "attention_flops_per_token": attention_flops,
+        "canon_flops_per_token": canon_flops,
+        "total_flops_per_token": total_flops,
+    }
+
+
+def exact_flops_per_token(config: Any) -> int:
+    """Return total forward+backward FLOPs per token for ModelConfig."""
+    return exact_flops_breakdown(config)["total_flops_per_token"]
 
 
 def geometric_mean(values: np.ndarray) -> float:
@@ -168,14 +235,35 @@ def geometric_mean(values: np.ndarray) -> float:
 
 
 def validation_bpb_scale(
-    dataset_dir: Path, tokenizer: str
+    dataset_dir: Path,
+    tokenizer: str,
+    *,
+    validation_dir: Path | None = None,
+    source_bytes: int | None = None,
 ) -> tuple[float, int, int]:
-    dataset_root = dataset_dir.expanduser().resolve()
-    validation_dir = (dataset_root / f"validation_{tokenizer}").resolve()
-    if validation_dir.parent != dataset_root:
-        raise ValueError(f"invalid tokenizer dataset name: {tokenizer!r}")
+    if validation_dir is not None:
+        raw_val_dir = validation_dir.expanduser()
+        if raw_val_dir.is_symlink():
+            raise ValueError(f"refusing symlink validation directory: {raw_val_dir}")
+        resolved_validation_dir = raw_val_dir.resolve()
+    else:
+        if "/" in tokenizer or "\\" in tokenizer or ".." in tokenizer or "\x00" in tokenizer:
+            raise ValueError(f"invalid tokenizer dataset name: {tokenizer!r}")
+        raw_dataset_dir = dataset_dir.expanduser()
+        if raw_dataset_dir.is_symlink():
+            raise ValueError(f"refusing symlink dataset directory: {raw_dataset_dir}")
+        dataset_root = raw_dataset_dir.resolve()
+        dir_name = f"validation_{tokenizer}" if tokenizer else "validation"
+        raw_val_dir = dataset_root / dir_name
+        if raw_val_dir.is_symlink():
+            raise ValueError(f"refusing symlink validation directory: {raw_val_dir}")
+        resolved_validation_dir = raw_val_dir.resolve()
+        if resolved_validation_dir.parent != dataset_root:
+            raise ValueError(f"invalid tokenizer dataset name: {tokenizer!r}")
 
-    metadata_path = validation_dir / "metadata.json"
+    metadata_path = resolved_validation_dir / "metadata.json"
+    if metadata_path.is_symlink():
+        raise ValueError(f"refusing symlink validation metadata: {metadata_path}")
     if not metadata_path.is_file():
         raise FileNotFoundError(
             f"validation metadata for tokenizer {tokenizer!r} not found: "
@@ -185,7 +273,11 @@ def validation_bpb_scale(
         metadata = json.load(file)
 
     token_count = metadata.get("token_count")
-    source_byte_count = metadata.get("source_text_byte_count")
+    source_byte_count = (
+        source_bytes
+        if source_bytes is not None
+        else metadata.get("source_text_byte_count")
+    )
     if (
         not isinstance(token_count, int)
         or isinstance(token_count, bool)
@@ -197,7 +289,10 @@ def validation_bpb_scale(
         or isinstance(source_byte_count, bool)
         or source_byte_count <= 0
     ):
-        raise ValueError(f"invalid source_text_byte_count in {metadata_path}")
+        raise ValueError(
+            f"invalid or missing source_text_byte_count in {metadata_path}; "
+            "pass --source-bytes to override"
+        )
 
     scale = token_count / (source_byte_count * math.log(2.0))
     return scale, token_count, source_byte_count
@@ -207,7 +302,7 @@ def read_scaling_data(csv_path: Path, tokenizer: str) -> ScalingData:
     if not csv_path.is_file():
         raise FileNotFoundError(f"scaling-loss CSV does not exist: {csv_path}")
 
-    rows: list[tuple[float, float, float]] = []
+    rows: list[tuple[float, float, float, float | None]] = []
     with csv_path.open(encoding="utf-8", newline="") as file:
         reader = csv.DictReader(file)
         columns = set(reader.fieldnames or ())
@@ -216,14 +311,28 @@ def read_scaling_data(csv_path: Path, tokenizer: str) -> ScalingData:
             raise ValueError(
                 f"{csv_path} is missing required columns: {', '.join(sorted(missing))}"
             )
+        has_flops_col = "flops_per_token" in columns
 
         for line_number, row in enumerate(reader, start=2):
-            if row["tokenizer"].strip().casefold() != tokenizer.casefold():
+            raw_tokenizer = row.get("tokenizer")
+            if raw_tokenizer is None:
+                raise ValueError(
+                    f"missing tokenizer column value in {csv_path} line {line_number}"
+                )
+            if raw_tokenizer.strip().casefold() != tokenizer.casefold():
                 continue
             try:
                 parameters = float(row["parameters"])
                 train_tokens = float(row["train_tokens"])
                 validation_loss = float(row["validation_loss"])
+                flops_val: float | None = None
+                if has_flops_col:
+                    raw_flops = (row.get("flops_per_token") or "").strip()
+                    if raw_flops:
+                        parsed_flops = float(raw_flops)
+                        if not math.isfinite(parsed_flops) or parsed_flops <= 0.0:
+                            raise ValueError("flops_per_token must be finite and positive")
+                        flops_val = parsed_flops
             except (TypeError, ValueError) as error:
                 raise ValueError(
                     f"invalid numeric value in {csv_path} line {line_number}"
@@ -235,16 +344,18 @@ def read_scaling_data(csv_path: Path, tokenizer: str) -> ScalingData:
                     f"all numeric values must be finite and positive in "
                     f"{csv_path} line {line_number}"
                 )
-            rows.append(values)
+            rows.append((*values, flops_val))
 
     if not rows:
         raise ValueError(f"no rows found for tokenizer {tokenizer!r} in {csv_path}")
 
-    observations = np.asarray(rows, dtype=np.float64)
-    parameters = observations[:, 0]
-    train_tokens = observations[:, 1]
-    validation_loss = observations[:, 2]
-    unique_points = np.unique(observations[:, :2], axis=0)
+    parameters = np.asarray([r[0] for r in rows], dtype=np.float64)
+    train_tokens = np.asarray([r[1] for r in rows], dtype=np.float64)
+    validation_loss = np.asarray([r[2] for r in rows], dtype=np.float64)
+    flops_arr: np.ndarray | None = None
+    if all(r[3] is not None for r in rows):
+        flops_arr = np.asarray([float(r[3]) for r in rows], dtype=np.float64)
+    unique_points = np.unique(np.column_stack((parameters, train_tokens)), axis=0)
 
     if len(unique_points) < 7:
         raise ValueError(
@@ -261,6 +372,7 @@ def read_scaling_data(csv_path: Path, tokenizer: str) -> ScalingData:
         validation_loss=validation_loss,
         parameter_reference=geometric_mean(parameters),
         token_reference=geometric_mean(train_tokens),
+        flops_per_token=flops_arr,
     )
 
 
@@ -930,10 +1042,218 @@ def fit_summary(data: ScalingData, fits: list[LawFit]) -> dict[str, object]:
     }
 
 
+def _observation_compute_budgets(data: ScalingData) -> np.ndarray:
+    if data.flops_per_token is not None:
+        return data.flops_per_token * data.train_tokens
+    return 6.0 * data.parameters * data.train_tokens
+
+
+def compute_isoflops_summary(
+    data: ScalingData,
+    *,
+    tolerance: float = 0.12,
+    validation_scale: float = 1.0,
+) -> list[dict[str, object]]:
+    """Group runs into near-constant FLOPs buckets and fit empirical quadratic L(log N) optima."""
+    budgets = _observation_compute_budgets(data)
+    order = np.argsort(budgets)
+    log_c = np.log(budgets[order])
+    params_s = data.parameters[order]
+    tokens_s = data.train_tokens[order]
+    losses_s = data.validation_loss[order] * validation_scale
+    budgets_s = budgets[order]
+
+    summaries: list[dict[str, object]] = []
+    idx = 0
+    n_obs = len(order)
+    while idx < n_obs:
+        end = idx + 1
+        while end < n_obs and (log_c[end] - log_c[idx]) <= 2.0 * tolerance:
+            end += 1
+        p_b = params_s[idx:end]
+        d_b = tokens_s[idx:end]
+        l_b = losses_s[idx:end]
+        c_b = budgets_s[idx:end]
+        if len(np.unique(p_b)) >= 3:
+            log_n = np.log(p_b)
+            log_d = np.log(d_b)
+            quad = np.polyfit(log_n, l_b, 2)
+            a, b, c_coef = float(quad[0]), float(quad[1]), float(quad[2])
+            c_mean = float(np.exp(np.mean(np.log(c_b))))
+            best_obs_idx = int(np.argmin(l_b))
+            entry: dict[str, object] = {
+                "compute_flops": c_mean,
+                "points": int(end - idx),
+                "unique_parameters": int(len(np.unique(p_b))),
+                "convex": bool(a > 1e-9),
+                "observed_best_parameters": float(p_b[best_obs_idx]),
+                "observed_best_tokens": float(d_b[best_obs_idx]),
+                "observed_best_metric": float(l_b[best_obs_idx]),
+            }
+            if a > 1e-9:
+                log_n_star = -b / (2.0 * a)
+                in_range = bool(float(np.min(log_n)) <= log_n_star <= float(np.max(log_n)))
+                log_n_clamped = float(np.clip(log_n_star, np.min(log_n), np.max(log_n)))
+                lin_d = np.polyfit(log_n, log_d, 1)
+                d_star = float(np.exp(lin_d[0] * log_n_clamped + lin_d[1]))
+                n_star = float(math.exp(log_n_clamped))
+                l_star = float(a * log_n_clamped * log_n_clamped + b * log_n_clamped + c_coef)
+                entry.update({
+                    "optimal_parameters": n_star,
+                    "optimal_tokens": d_star,
+                    "optimal_predicted_metric": l_star,
+                    "optimum_in_observed_range": in_range,
+                })
+            summaries.append(entry)
+            idx = end
+        else:
+            idx += 1
+    return summaries
+
+
+def bootstrap_law_fit(
+    data: ScalingData,
+    *,
+    fixed_k: float | None,
+    n_bootstrap: int,
+    restarts: int,
+    seed: int,
+    max_floor: float,
+) -> dict[str, object]:
+    """Estimate percentile confidence intervals via observation bootstrap."""
+    rng = np.random.default_rng(seed)
+    n_obs = len(data.validation_loss)
+    boot_restarts = max(16, min(restarts, 64))
+    samples: dict[str, list[float]] = {"alpha": [], "beta": [], "E": []}
+    if fixed_k is None:
+        samples["k"] = []
+
+    for draw_idx in range(n_bootstrap):
+        sub_data: ScalingData | None = None
+        for _attempt in range(16):
+            idx = rng.integers(0, n_obs, size=n_obs)
+            p_sub = data.parameters[idx]
+            d_sub = data.train_tokens[idx]
+            if (
+                len(np.unique(np.column_stack((p_sub, d_sub)), axis=0)) >= 7
+                and len(np.unique(p_sub)) >= 2
+                and len(np.unique(d_sub)) >= 2
+            ):
+                sub_data = ScalingData(
+                    tokenizer=data.tokenizer,
+                    parameters=p_sub,
+                    train_tokens=d_sub,
+                    validation_loss=data.validation_loss[idx],
+                    parameter_reference=geometric_mean(p_sub),
+                    token_reference=geometric_mean(d_sub),
+                    flops_per_token=(data.flops_per_token[idx] if data.flops_per_token is not None else None),
+                )
+                break
+        if sub_data is None:
+            continue
+        fit = fit_law(
+            sub_data,
+            fixed_k=fixed_k,
+            restarts=boot_restarts,
+            seed=seed + 1000 + draw_idx,
+            max_floor=max_floor,
+        )
+        coeffs = fit.raw_coefficients
+        for key in samples:
+            samples[key].append(float(coeffs[key]))
+
+    successful = len(samples["alpha"])
+    stats: dict[str, object] = {"requested_draws": n_bootstrap, "successful_draws": successful}
+    if successful > 0:
+        intervals: dict[str, dict[str, float]] = {}
+        for key, vals in samples.items():
+            arr = np.asarray(vals, dtype=np.float64)
+            intervals[key] = {
+                "median": float(np.percentile(arr, 50)),
+                "p05": float(np.percentile(arr, 5)),
+                "p95": float(np.percentile(arr, 95)),
+            }
+        stats["intervals"] = intervals
+    return stats
+
+
+def leave_largest_compute_out_audit(
+    data: ScalingData,
+    *,
+    fixed_k: float | None,
+    restarts: int,
+    seed: int,
+    max_floor: float,
+) -> dict[str, object]:
+    """Hold out the highest-compute tier to quantify true out-of-range extrapolation MAPE."""
+    budgets = _observation_compute_budgets(data)
+    order = np.argsort(budgets)
+    n_obs = len(order)
+    target_holdout = max(1, int(math.ceil(0.2 * n_obs)))
+    chosen_holdout = 0
+    for hold in range(target_holdout, 0, -1):
+        tr_idx = order[: n_obs - hold]
+        p_tr = data.parameters[tr_idx]
+        d_tr = data.train_tokens[tr_idx]
+        if (
+            len(np.unique(np.column_stack((p_tr, d_tr)), axis=0)) >= 7
+            and len(np.unique(p_tr)) >= 2
+            and len(np.unique(d_tr)) >= 2
+        ):
+            chosen_holdout = hold
+            break
+    if chosen_holdout == 0:
+        return {
+            "skipped": True,
+            "reason": "insufficient distinct (N, D) training points after holding out top compute tier",
+        }
+
+    tr_idx = order[: n_obs - chosen_holdout]
+    te_idx = order[n_obs - chosen_holdout :]
+    train_data = ScalingData(
+        tokenizer=data.tokenizer,
+        parameters=data.parameters[tr_idx],
+        train_tokens=data.train_tokens[tr_idx],
+        validation_loss=data.validation_loss[tr_idx],
+        parameter_reference=geometric_mean(data.parameters[tr_idx]),
+        token_reference=geometric_mean(data.train_tokens[tr_idx]),
+        flops_per_token=(data.flops_per_token[tr_idx] if data.flops_per_token is not None else None),
+    )
+    fit = fit_law(
+        train_data,
+        fixed_k=fixed_k,
+        restarts=restarts,
+        seed=seed,
+        max_floor=max_floor,
+    )
+    preds = predict(
+        np.asarray(fit.result.x),
+        data.parameters[te_idx] / train_data.parameter_reference,
+        data.train_tokens[te_idx] / train_data.token_reference,
+        fixed_k,
+    )
+    targets = data.validation_loss[te_idx]
+    abs_errs = np.abs(preds - targets)
+    holdout_mape = 100.0 * float(np.mean(abs_errs / targets))
+    return {
+        "skipped": False,
+        "law": fit.name,
+        "train_count": int(len(tr_idx)),
+        "holdout_count": int(len(te_idx)),
+        "holdout_min_flops": float(np.min(budgets[te_idx])),
+        "holdout_max_flops": float(np.max(budgets[te_idx])),
+        "train_mape_percent": float(fit.mape),
+        "holdout_mape_percent": holdout_mape,
+        "holdout_max_abs_err": float(np.max(abs_errs)),
+    }
+
+
 def main() -> None:
     args = parse_args()
     if args.restarts <= 0:
         raise ValueError("--restarts must be greater than zero")
+    if args.bootstrap < 0:
+        raise ValueError("--bootstrap must be non-negative")
     if not math.isfinite(args.max_floor) or args.max_floor <= 0.0:
         raise ValueError("--max-floor must be finite and greater than zero")
     if (
@@ -949,13 +1269,21 @@ def main() -> None:
             "--compute-budget values must be finite and greater than zero"
         )
 
+    if args.source_bytes is not None and args.source_bytes <= 0:
+        raise ValueError("--source-bytes must be positive")
+
     data = read_scaling_data(args.csv, args.tokenizer)
     validation_scale = 1.0
     validation_metric = "Validation loss"
     validation_metadata: dict[str, object] | None = None
     if args.plot_bpb:
         validation_scale, validation_tokens, validation_bytes = (
-            validation_bpb_scale(args.dataset_dir, args.tokenizer)
+            validation_bpb_scale(
+                args.dataset_dir,
+                args.tokenizer,
+                validation_dir=args.validation_dir,
+                source_bytes=args.source_bytes,
+            )
         )
         validation_metric = "Validation BPB"
         validation_metadata = {
@@ -984,9 +1312,32 @@ def main() -> None:
     summary["plot"] = {
         "extrapolation_factor": args.extrapolation_factor,
         "metric": "validation_bpb" if args.plot_bpb else "validation_loss",
+        "compute_formula": "exact_flops_per_token * D" if data.flops_per_token is not None else "6 * N * D",
     }
     if validation_metadata is not None:
         summary["plot"]["validation_metadata"] = validation_metadata
+    if args.isoflops:
+        summary["isoflops"] = compute_isoflops_summary(data, validation_scale=validation_scale)
+    if args.bootstrap > 0:
+        summary["bootstrap"] = {
+            "skaling": bootstrap_law_fit(
+                data, fixed_k=None, n_bootstrap=args.bootstrap, restarts=args.restarts,
+                seed=args.seed, max_floor=args.max_floor,
+            ),
+            "chinchilla": bootstrap_law_fit(
+                data, fixed_k=1.0, n_bootstrap=args.bootstrap, restarts=args.restarts,
+                seed=args.seed + 1, max_floor=args.max_floor,
+            ),
+        }
+    if args.leave_largest_out:
+        summary["leave_largest_out"] = {
+            "skaling": leave_largest_compute_out_audit(
+                data, fixed_k=None, restarts=args.restarts, seed=args.seed, max_floor=args.max_floor,
+            ),
+            "chinchilla": leave_largest_compute_out_audit(
+                data, fixed_k=1.0, restarts=args.restarts, seed=args.seed + 1, max_floor=args.max_floor,
+            ),
+        }
     unobserved_predictions = predict_unobserved_grid(
         data, fits, validation_scale
     )

@@ -8,8 +8,10 @@ import json
 import os
 import signal
 import subprocess
+import sys
 import tarfile
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -76,9 +78,64 @@ class ColabHelperTests(unittest.TestCase):
             "ProxyCommand /usr/local/bin/colab --auth adc ssh --proxy-mode -s sweep-1 --identity",
             text,
         )
-        self.assertIn(f"IdentityFile {priv_key}", text)
+        self.assertIn(f'IdentityFile "{priv_key}"', text)
         self.assertIn("ControlMaster auto", text)
-        self.assertIn(f"ControlPath {colab_session.control_socket_path('sweep-1')}", text)
+        self.assertIn(f'ControlPath "{colab_session.control_socket_path("sweep-1")}"', text)
+
+    def test_ssh_config_hardening_control_dir_quoting_and_percent_escape(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            xdg_dir = root / "xdg space"
+            xdg_dir.mkdir(mode=0o700)
+            key_dir = root / "dir with space %h"
+            key_dir.mkdir()
+            priv_key = key_dir / "id%p_ed25519"
+            priv_key.write_text("private")
+
+            with patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(xdg_dir)}, clear=False), \
+                    patch.object(colab_session.shutil, "which", return_value="/usr/local/bin/colab"):
+                sock = colab_session.control_socket_path("sess%h-1")
+                self.assertEqual(sock.parent, xdg_dir / "pavullmo-ctl")
+                self.assertEqual(os.stat(sock.parent).st_mode & 0o777, 0o700)
+                text = colab_session.build_ssh_config_text(
+                    "sess%h-1", colab_auth="adc", identity=str(priv_key),
+                )
+            self.assertIn(f'IdentityFile "{str(priv_key).replace("%", "%%")}"', text)
+            self.assertIn(f'ControlPath "{str(sock).replace("%", "%%")}"', text)
+            self.assertIn("%%h", text)
+
+            ssh_bin = colab_session.shutil.which("ssh")
+            if ssh_bin:
+                cfg_file = root / "test.sshconfig"
+                cfg_file.write_text(text, encoding="utf-8")
+                parsed = subprocess.run(
+                    [ssh_bin, "-F", str(cfg_file), "-G", colab_session.SSH_HOST_ALIAS],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertIn(f"identityfile {str(priv_key).replace('%', '%%')}", parsed.stdout)
+                self.assertIn(f"controlpath {str(sock).replace('%', '%%')}", parsed.stdout)
+
+            # Reject insecure permissions or symlink on socket dir.
+            bad_xdg = root / "bad_xdg"
+            (bad_xdg / "pavullmo-ctl").mkdir(parents=True)
+            (bad_xdg / "pavullmo-ctl").chmod(0o777)
+            with patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(bad_xdg)}, clear=False):
+                with self.assertRaises(PermissionError):
+                    colab_session.control_socket_path("s1")
+
+            sym_xdg = root / "sym_xdg"
+            sym_xdg.mkdir(mode=0o700)
+            (sym_xdg / "pavullmo-ctl").symlink_to(xdg_dir)
+            with patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(sym_xdg)}, clear=False):
+                with self.assertRaises(PermissionError):
+                    colab_session.control_socket_path("s1")
+
+        # Reject injection characters in session, auth, or identity.
+        for bad in ("bad\nHost *", "bad\rHost *", "bad\x00x", 'bad"quote'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                colab_session.build_ssh_config_text(bad)
 
 
 class ArchiveAndCsvMergeTests(unittest.TestCase):
@@ -122,6 +179,18 @@ class ArchiveAndCsvMergeTests(unittest.TestCase):
             _write_tar_gz(unsafe_archive, {"../escaped.txt": b"evil"})
             with self.assertRaises(tarfile.TarError):
                 colab_session.extract_tar_archive(unsafe_archive, root / "safe_dest")
+
+            outside = root / "outside"
+            outside.mkdir()
+            sym_dest = root / "sym_runs"
+            sym_dest.mkdir()
+            (sym_dest / "escape_dir").symlink_to(outside)
+            evil_src = root / "evil_src"
+            (evil_src / "escape_dir").mkdir(parents=True)
+            (evil_src / "escape_dir/pwn.txt").write_bytes(b"pwn")
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                colab_session.merge_directory_tree(evil_src, sym_dest)
+            self.assertFalse((outside / "pwn.txt").exists())
 
     def test_merge_runs_csv_remaps_paths_and_deduplicates_compact_and_multiline_rows(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -209,6 +278,49 @@ class ArchiveAndCsvMergeTests(unittest.TestCase):
                     local_output_dir=local_runs,
                 )
 
+    def test_remap_model_path_normalizes_and_blocks_traversal_and_malformed_csv(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            local_runs = root / "local_runs"
+            local_runs.mkdir()
+
+            escaped = "/content/outputs/runs/../../etc/passwd"
+            self.assertEqual(
+                colab_session.remap_model_path(
+                    escaped,
+                    remote_output_dir="/content/outputs/runs",
+                    local_output_dir=local_runs,
+                ),
+                escaped,
+            )
+            normalized = colab_session.remap_model_path(
+                "/content/outputs/runs/a/../b/ckpt.pt",
+                remote_output_dir="/content/outputs/runs",
+                local_output_dir=local_runs,
+            )
+            self.assertEqual(normalized, str((local_runs / "b/ckpt.pt").resolve()))
+
+            header = ",".join(colab_session.RUNS_CSV_FIELDS)
+            missing_col_csv = root / "missing.csv"
+            with self.assertRaisesRegex(ValueError, "malformed row"):
+                colab_session.merge_runs_csv(
+                    header + "\na,b,c\n",
+                    missing_col_csv,
+                    remote_output_dir="/content/outputs/runs",
+                    local_output_dir=local_runs,
+                )
+            self.assertFalse(missing_col_csv.exists())
+
+            extra_col_csv = root / "extra.csv"
+            with self.assertRaisesRegex(ValueError, "malformed row"):
+                colab_session.merge_runs_csv(
+                    header + "\na,b,c,d,e,f,g,extra\n",
+                    extra_col_csv,
+                    remote_output_dir="/content/outputs/runs",
+                    local_output_dir=local_runs,
+                )
+            self.assertFalse(extra_col_csv.exists())
+
 
 class LiveTensorBoardSyncTests(unittest.TestCase):
     def test_live_tensorboard_sync_polls_retries_errors_and_stops_on_exit(self):
@@ -259,6 +371,9 @@ class LiveTensorBoardSyncTests(unittest.TestCase):
             )
             cmd = run.call_args.args[0]
             self.assertEqual(cmd[0], "rsync")
+            self.assertNotIn("-az", cmd)
+            for flag in ("-rtz", "--no-links", "--no-specials", "--no-devices", "--protect-args"):
+                self.assertIn(flag, cmd)
             self.assertIn("events.out.tfevents.*", cmd)
             self.assertIn("--prune-empty-dirs", cmd)
             self.assertEqual(cmd[-2], "colab-runtime:/content/outputs/runs/")
@@ -343,6 +458,8 @@ class ColabSessionEntrypointTests(unittest.TestCase):
             ["--gpu", "T4", "--", "true"],
             ["--dataset", "train_10m", "--", "true"],
             ["--reuse", "--", "true"],
+            ["--reuse", "--session", "   ", "--", "true"],
+            ["--session", "   ", "--", "true"],
             ["--session", "s5"],
         ):
             with self.subTest(args=args), \
@@ -431,7 +548,7 @@ class PretrainColabEntrypointTests(unittest.TestCase):
     def test_sigint_forwards_kill_int_to_remote_pid(self):
         fake_proc = MagicMock()
 
-        def wait_with_interrupt():
+        def wait_with_interrupt(timeout=None):
             os.kill(os.getpid(), signal.SIGINT)
             return 0
 
@@ -441,7 +558,7 @@ class PretrainColabEntrypointTests(unittest.TestCase):
                 patch.object(pretrain_colab, "sync_workspace"), \
                 patch.object(pretrain_colab, "_interrupt_remote_training") as interrupt_remote, \
                 patch.object(pretrain_colab.subprocess, "run", return_value=SimpleNamespace(returncode=0)), \
-                patch.object(pretrain_colab.subprocess, "Popen", return_value=fake_proc):
+                patch.object(pretrain_colab.subprocess, "Popen", return_value=fake_proc) as popen:
             pretrain_colab.main([
                 "--config", "10m_tuned_config",
                 "--extends", "colab_config",
@@ -449,7 +566,120 @@ class PretrainColabEntrypointTests(unittest.TestCase):
                 "--session", "manual-s2",
             ])
 
+        self.assertTrue(popen.call_args.kwargs.get("start_new_session"))
         interrupt_remote.assert_called_once()
+
+    def test_managed_command_isolates_process_group_and_forwards_sigint(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            ready = root / "ready.json"
+            done = root / "done.json"
+            child_script = root / "child.py"
+            child_script.write_text(
+                "import json, os, signal, time\n"
+                "from pathlib import Path\n"
+                "received = []\n"
+                "def handler(signum, _frame):\n"
+                "    received.append(signum)\n"
+                "signal.signal(signal.SIGINT, handler)\n"
+                f"Path({str(ready)!r}).write_text(json.dumps({{'pgid': os.getpgid(0)}}))\n"
+                "deadline = time.monotonic() + 5.0\n"
+                "while not received and time.monotonic() < deadline:\n"
+                "    time.sleep(0.02)\n"
+                f"Path({str(done)!r}).write_text(json.dumps({{'received': received}}))\n"
+                "raise SystemExit(0 if len(received) == 1 else 2)\n",
+                encoding="utf-8",
+            )
+            parent_code = (
+                "import os, sys; "
+                "from pavullmo.colab_session import _run_managed_command; "
+                f"raise SystemExit(_run_managed_command([sys.executable, {str(child_script)!r}], env=os.environ.copy()))"
+            )
+            env = os.environ.copy()
+            env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+            parent = subprocess.Popen(
+                [sys.executable, "-c", parent_code],
+                env=env,
+                start_new_session=True,
+            )
+            try:
+                deadline = time.monotonic() + 5.0
+                while not ready.exists() and time.monotonic() < deadline:
+                    if parent.poll() is not None:
+                        self.fail(f"parent exited prematurely with {parent.returncode}")
+                    time.sleep(0.02)
+                self.assertTrue(ready.exists(), "child did not become ready")
+                child_pgid = json.loads(ready.read_text())["pgid"]
+                self.assertNotEqual(child_pgid, parent.pid)
+                os.killpg(parent.pid, signal.SIGINT)
+                returncode = parent.wait(timeout=5)
+                self.assertEqual(returncode, 0)
+                self.assertEqual(json.loads(done.read_text())["received"], [signal.SIGINT])
+            finally:
+                if parent.poll() is None:
+                    parent.kill()
+                    parent.wait(timeout=5)
+
+    def test_managed_command_second_signal_terminates_child(self):
+        fake_proc = MagicMock()
+        fake_proc.poll.return_value = None
+        calls = {"count": 0}
+
+        def wait_twice(timeout=None):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                os.kill(os.getpid(), signal.SIGINT)
+                raise subprocess.TimeoutExpired(["cmd"], timeout or 0.2)
+            if calls["count"] == 2:
+                os.kill(os.getpid(), signal.SIGINT)
+                return 0
+            return 0
+
+        fake_proc.wait.side_effect = wait_twice
+        with patch.object(colab_session.subprocess, "Popen", return_value=fake_proc) as popen:
+            rc = colab_session._run_managed_command(["echo", "hi"], env={"A": "1"})
+
+        self.assertEqual(rc, 0)
+        self.assertTrue(popen.call_args.kwargs.get("start_new_session"))
+        fake_proc.send_signal.assert_called_once_with(signal.SIGINT)
+        fake_proc.terminate.assert_called_once_with()
+
+    def test_keyboard_interrupt_during_download_still_stops_vm(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with patch.dict(os.environ, {}, clear=True), \
+                    patch.object(colab_session, "create_session"), \
+                    patch.object(colab_session, "sync_workspace"), \
+                    patch.object(colab_session, "_run_managed_command", return_value=0), \
+                    patch.object(colab_session, "download_and_merge_outputs", side_effect=KeyboardInterrupt), \
+                    patch.object(colab_session, "close_ssh_master") as close_master, \
+                    patch.object(colab_session, "stop_session") as stop_vm:
+                with self.assertRaises(KeyboardInterrupt):
+                    colab_session.main([
+                        "-s", "kb-stop",
+                        "--no-tensorboard-sync",
+                        "--local-output-dir", str(root / "runs"),
+                        "--local-runs-csv", str(root / "runs.csv"),
+                        "--", "true",
+                    ])
+
+        close_master.assert_called_once()
+        stop_vm.assert_called_once_with("kb-stop", colab_auth="")
+
+    def test_ssh_config_connect_timeout_and_rsync_timeout(self):
+        self.assertIn("ConnectTimeout 30", colab_session.build_ssh_config_text("s1"))
+        with tempfile.TemporaryDirectory() as folder:
+            with patch.object(
+                colab_session.subprocess,
+                "run",
+                side_effect=subprocess.TimeoutExpired(["rsync"], 60),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "timed out"):
+                    colab_session.sync_tensorboard_events_once(
+                        Path(folder) / "sshconfig",
+                        remote_output_dir="/content/outputs/runs",
+                        local_output_dir=Path(folder) / "local",
+                    )
 
 
 if __name__ == "__main__":

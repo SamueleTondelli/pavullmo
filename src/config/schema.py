@@ -29,6 +29,10 @@ class ModelConfig(Config):
     canon_layers: bool = False
     attn_bias: bool = False
     canon_kernel_size: int = Field(default=4, gt=0)
+    residual_kind: Literal["standard", "block_attnres", "mhc"] = "standard"
+    attnres_blocks: int = Field(default=6, gt=0)
+    mhc_streams: int = Field(default=4, gt=0)
+    mhc_sinkhorn_iters: int = Field(default=20, gt=0)
 
     @model_validator(mode="after")
     def validate_heads(self) -> Self:
@@ -61,7 +65,8 @@ class MuonConfig(Config):
     weight_decay: float = Field(default=0.05, ge=0)
     momentum: float = Field(default=0.95, ge=0, lt=1)
     nesterov: bool = True
-    adjust_lr_fn: Literal["original", "match_rms_adamw"] = "match_rms_adamw"
+    adjust_lr_fn: Literal["original", "match_rms_adamw", "spectral_mup"] = "match_rms_adamw"
+    hyperball: bool = False
     eps: float = Field(default=1e-7, gt=0)
     ns_iters: int = Field(default=5, gt=0, lt=100)
     ns_coefficients: list[float] = Field(
@@ -162,6 +167,12 @@ class LoggingConfig(Config):
     )
     hessian_power_iters: int = Field(default=10, gt=0)
     hessian_probe_batch_size: int = Field(default=4, gt=0)
+    activation_probe_interval: int = Field(
+        default=0,
+        ge=0,
+        description="Zero disables eager activation, coordinate-check, and attention-sink probes.",
+    )
+    activation_probe_batch_size: int = Field(default=4, gt=0)
 
 
 class CheckpointConfig(Config):

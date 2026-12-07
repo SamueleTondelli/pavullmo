@@ -207,33 +207,83 @@ Open both traces in Nsight Systems GUI (`nsys-ui`) and check:
 
 ### Planned & Executed Experiment Tracker
 
-| Exp ID | Change / Scope | Target Bottleneck | Implementation Status | Curiosity Run / Job ID | Measured Result (`BS=64`, 8× B300 unless noted) |
+| Exp ID | Change / Scope | Target Bottleneck | Implementation Status | Curiosity Run / Job ID | Measured Result (`BS=64`, `8× B300` unless noted) |
 |---|---|---|---|---|---|
-| **Exp-0 (Baseline)** | Unmodified `torch.optim.Muon` + 6 syncs/step + unconditional single-GPU `grad.clone()` | Baseline measurement | Done (`jobs 15946–15948`) | `15946` (sweep), `15947` (`1× bs=16`), `15948` (`1× bs=64`) | 8× B300 `BS=64`: `2,194,956.9 tok/s` (`238.86 ms/step`, `~65.4 ms/step` fixed overhead); `1× BS=64`: `:optimizer/muon` = `36.62 ms/step` (`4,284` GPU ops), `cudaStreamSynchronize` = `6` calls/step |
-| **P0 (`BatchedMuon`)** | Shape-bucketed `torch.bmm`/`torch.baddbmm` Newton-Schulz (`BatchedMuon` in [optimizer.py](file:///home/carruc/repos/pavullmo/src/components/optimizer.py)) + DDP-sharded NS with overlapped async `dist.all_gather_into_tensor`; `momentum_buffer` state-dict parity preserved | `#1`: `37–68 ms/step` eager Muon loop (`4,284` ops/step across 126 matrices) | Implemented locally; tested on CPU/CUDA/DDP | *(pending Curiosity sweep + `nsys`)* | *(fill post-run: expected steep drop in `:optimizer/muon` ops/time and ~8× less NS work per rank under 8-GPU DDP)* |
-| **P1 (Single-sync + guarded clone)** | Defer metric/norm host readback in [pretraining_trainer.py](file:///home/carruc/repos/pavullmo/src/components/pretraining_trainer.py) to one `step_stats_sync` per step; guard single-GPU `grad.clone()` with `grad_accum_steps > 1` | `#2` (`6` D2H syncs/step blocking async backward) & `#3` (`254` single-GPU `grad.clone()` D2D/step) | Implemented locally; tested on CPU/CUDA/DDP | *(pending Curiosity sweep + `nsys`)* | *(fill post-run: expected `cudaStreamSynchronize` calls `30 → 5` across 5 steps and elimination of the `1,270` unnested D2D `grad.clone()` copies on 1-GPU)* |
-| **P2 (8× B300 DDP `nsys` + sweep)** | Add `nvtx_gpu_proj_sum` + `cuda_gpu_mem_time_sum` + `NSYS_TMPDIR="$TMPDIR"` in [profile_nsys_b300.sbatch](file:///home/carruc/repos/pavullmo/scripts/curiosity/profile_nsys_b300.sbatch); capture 8× B300 DDP `nsys` trace at `BS=64` + full sweep | Quantify exact 8-GPU NCCL all-reduce + `BatchedMuon` `all_gather` overlap and post-P0/P1 throughput | Script ready locally | *(pending Curiosity `sbatch`)* | *(fill post-run: 8-GPU DDP `BS=16..128` tok/s, ms/step, and `nvtx_gpu_proj_sum` overlap breakdown)* |
+| **Exp-0 (Baseline)** | Unmodified `torch.optim.Muon` + 6 syncs/step + unconditional single-GPU `grad.clone()` | Baseline measurement | Done (`jobs 15946–15948`) | `15946` (`8×` sweep), `15947` (`1× bs=16`), `15948` (`1× bs=64`) | `8× BS=64`: `2,194,956.9 tok/s` (`274,369.6/GPU`, `238.86 ms/step`, `~65.4 ms/step` fixed overhead); `1× BS=64`: `310.2K tok/s`, `:optimizer/muon` = `36.62 ms/step` (`4,284` GPU ops), `cudaStreamSynchronize` = `6` calls/step |
+| **P0 (`BatchedMuon`)** | Shape-bucketed `torch.bmm`/`torch.baddbmm` Newton-Schulz (`BatchedMuon` in [optimizer.py](file:///home/carruc/repos/pavullmo/src/components/optimizer.py)) + DDP-sharded NS with overlapped async `dist.all_gather_into_tensor`; `momentum_buffer` state-dict parity preserved | `#1`: `37–68 ms/step` eager Muon loop (`4,284` ops/step across 126 matrices) | Done & verified (`8× B300`) | `16104` (`8×` sweep) | Combined P0+P1 fixed per-step overhead cut **`~65.4 → ~18.4 ms/step`** (`-47.0 ms/step`, **`-72%`**); `BS=64` step time **`238.86 → 194.67 ms/step`** (`2,693,152.5 tok/s`, `+22.7%`) |
+| **P1 (Single-sync + guarded clone)** | Defer metric/norm host readback in [pretraining_trainer.py](file:///home/carruc/repos/pavullmo/src/components/pretraining_trainer.py) to one `step_stats_sync` per step; guard single-GPU `grad.clone()` with `grad_accum_steps > 1` | `#2` (`6` D2H syncs/step blocking async backward) & `#3` (`254` single-GPU `grad.clone()` D2D/step) | Done & verified (`8× B300`) | `16104` (`8×` sweep), `16105` (`8× BS=64 nsys`) | Combined P0+P1 `BS=16`: **`1,089,286.9 → 1,878,634.9 tok/s`** (`+72.5%` / `1.72×`, `120.33 → 69.77 ms/step`) |
+| **P2 (`8× B300 DDP nsys`)** | Captured 8× B300 DDP `nsys` trace at `BS=64` with enhanced [profile_nsys_b300.sbatch](file:///home/carruc/repos/pavullmo/scripts/curiosity/profile_nsys_b300.sbatch) (`nvtx_gpu_proj_sum`, `cuda_gpu_mem_time_sum`, `NSYS_TMPDIR="$TMPDIR"`) | Inspect remaining `~18.4 ms/step` fixed overhead (DDP NCCL all-reduce + `BatchedMuon` `all_gather` + `step_stats_sync`) | Done (`job 16105`) | `16105` (`8× BS=64`, `40` step-rank instances) | `:train_step` GPU proj = `195.24 ms/step` (`864.3` ops/step); `:optimizer/muon` = `6.33 ms/step` (`292.3` ops/step, **5.8× faster** & **14.7× fewer ops** vs `job 15948`); `ncclBroadcast` = `1.62 ms/step`, `AllReduce_u32` = `2.64 ms/call` |
 
-### Curiosity Launch Commands (After Pushing Changes)
+### 8× B300 Post-P0/P1 Batch-Size Sweep (`job 16104`) vs Baseline (`job 15946`)
 
-1. **8× B300 Post-P0/P1 Batch-Size Sweep** (apples-to-apples vs `job 15946`):
+Source: `/home/cic-zketb/smoke_work/results/bench_bs_sweep_16104.csv` (`grad_accum_steps=1`, `seq_len=1024`, `world_size=8`, `torch.compile=true`, `muon_adamw`).
+
+| BS/GPU | Global Tok/Step | Baseline tok/s (`15946`) | Post-P0/P1 tok/s (`16104`) | Speedup | Max tok/s (`16104`) | Per-GPU tok/s (`16104`) | Baseline ms/step | Post-P0/P1 ms/step | Peak VRAM (GiB) | Status |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|
+| 16 | 131,072 | 1,089,286.9 | **1,878,634.9** | **+72.5% (1.72×)** | 1,904,502.2 | 234,829.4 | 120.33 | **69.77** (`-50.56 ms`) | 21.87 | OK |
+| 32 | 262,144 | 1,708,842.9 | **2,384,015.1** | **+39.5% (1.40×)** | 2,394,651.8 | 298,001.9 | 153.40 | **109.96** (`-43.44 ms`) | 39.72 | OK |
+| 64 | 524,288 | 2,194,956.9 | **2,693,152.5** | **+22.7% (1.23×)** | 2,695,043.2 | **336,644.1** | 238.86 | **194.67** (`-44.19 ms`) | 75.43 | OK |
+| 128 | 1,048,576 | 2,542,782.4 | **2,826,580.1** | **+11.2% (1.11×)** | 2,830,817.0 | 353,322.5 | 412.37 | **370.97** (`-41.40 ms`) | 146.86 | OK |
+
+#### Key Takeaways (`job 16104`)
+
+1. **Fixed per-step overhead cut by `~72%` (`~65.4 → ~18.4 ms/step`)**:
+   - Linear regression across `BS=64 → 128` gives `2.75 ms/(seq/GPU)` compute slope and **`~18.4 ms/step`** fixed intercept (down `-47.0 ms/step` from `15946`'s `~65.4 ms/step`).
+   - Across all batch sizes, `~41–51 ms/step` disappeared cleanly without touching model math or peak VRAM (`21.87 / 39.72 / 75.43 / 146.86 GiB`, unchanged); `$HOME` stayed at **`17G`**.
+   - At `BS=64`, per-GPU throughput on `8× B300` DDP (**`336.6K tok/s/GPU`**, `194.67 ms/step`) is now *higher* than the pre-P0/P1 `1× B300` single-GPU run (**`310.2K tok/s`**, `211.27 ms/step` in `job 15948`).
+2. **Updated 8× B300 training-time projections**:
+   - `BS=64` (`2,693,152.5 tok/s`): **6B tokens ≈ 37 min** (`37.1 min`); **20B tokens ≈ 2.06 h**.
+   - `BS=128` (`2,826,580.1 tok/s`): **6B tokens ≈ 35 min** (`35.4 min`); **20B tokens ≈ 1.97 h**.
+
+### 8× B300 DDP `nsys` Breakdown (`job 16105`, `BS=64`, `5` steps × `8` ranks = `40` instances)
+
+Source: `/home/cic-zketb/smoke_work/results/profiles/nsys_300m_ngpu8_bs64_job16105_stats.txt` (`6.8M` `.nsys-rep`, `50K` `_stats.txt`).
+
+| Phase / Kernel (`40` instances = `8 GPUs × 5 steps`, except as noted) | CPU Wall / step (`nvtx_sum`) | GPU Proj / step (`nvtx_gpu_proj_sum`) | GPU Ops / step | Notes / Change vs 1× Baseline (`job 15948`) |
+|---|---:|---:|---:|---|
+| `:train_step` | `196.17 ms` | `195.24 ms` | **`864.3`** | `5.8×` fewer GPU ops/step than `15948` (`5,026` ops) |
+| `:forward_backward` (fwd + loss) | `98.02 ms` | `56.62 ms` | `507.0` | Async autograd backward overlaps until `:grad_clip` |
+| `:optimizer/muon` | `5.38 ms` | **`6.33 ms`** | **`292.3`** | **`5.8×` faster** & **`14.7×` fewer ops** (`36.62 ms` / `4,284` ops in `15948`) |
+| ↳ `NCCL:ncclAllGather` (inside Muon) | `0.13 ms` | **`2.41 ms`** | `4.0` | Overlapped 4-bucket shard gather (`603.6 µs` avg) |
+| `:grad_clip` | `2.58 ms` | `1.92 ms` | `39.0` | CPU stall cut from `89.67 → 2.58 ms` |
+| `:optimizer/adamw` | `0.70 ms` | `0.80 ms` | `7.0` | Fused multi-tensor update |
+| `:ddp_metrics_allreduce` | `0.18 ms` | `0.55 ms` | `1.0` | `ncclDevKernel_AllReduce_Sum_f64_RING_LL` (`40`B stats) |
+| `:step_stats_sync` | `0.42 ms` | `0.015 ms` | `3.0` | Single D2H sync/step inside `_update()` (`16.83 ms` total across 40) |
+| `:data_h2d` | `0.59 ms` | `0.23 ms` | `2.0` | Median `46.7 µs` GPU proj |
+| `NCCL:ncclAllReduce` (DDP grad buckets) | `1.24 ms` | **`25.19 ms`** | `29.0` | `1,160` FP32 `RING_LL` launches (`11.8%` kernel time), mostly overlapped with bwd |
+| `NCCL:ncclBroadcast` (DDP buffers) | `0.055 ms` | **`1.62 ms`** | `1.0` | Broadcasts `rope_cos`/`rope_sin` every forward (`max 4.94 ms`) |
+| `ncclDevKernel_AllReduce_Sum_u32_RING_LL` (`sync_stop_requested`) | — | **`2.64 ms/call`** | `0.8` (`32` calls) | `32` calls = `8 GPUs × 4 steps` (step 15 runs after stop); `med 3.03 ms`, `max 4.88 ms` |
+
+- **MemOps & APIs (`cuda_gpu_mem_time_sum`, `cuda_api_sum`, all `8` GPUs × `5` steps)**:
+  - `13,250` Device-to-Device `cudaMemcpyAsync` (`52.34 ms` total = `1.31 ms/GPU/step`), `152` H2D (`80` `:data_h2d` + `40` `tokens_t` + `32` `sync_stop_requested`), `150` `cudaMemsetAsync` (`3.75`/GPU/step vs `126`/GPU/step in `15948`), `72` D2H (`40` `:step_stats_sync` + `32` `sync_stop_requested`).
+  - `cudaStreamSynchronize`: `144` calls across 8 GPUs × 5 steps (`max 85.76 ms`), down from `6` calls/GPU/step in `15948`.
+
+#### Remaining `~18.4 ms/step` & Optional P3 Micro-Optimizations
+
+8× B300 at `BS=64` is now **~86% compute-bound** (`2.693M tok/s`). The remaining `~18.4 ms/step` breaks down cleanly into four concrete targets if we want another `~6–10 ms/step`:
+
+1. **`DistributedDataParallel(..., broadcast_buffers=False)`** — eliminates the `1.62 ms/step` (`max 4.94 ms`) `ncclBroadcast` of immutable `rope_cos`/`rope_sin` buffers (zero math change).
+2. **Avoid mixed FP32/BF16 fallback in `BatchedMuon` `_foreach_add_`** — casting `ortho_wide` to `float32` before `_foreach_add_` replaces per-tensor `CUDAFunctor_add<float>` (`90`/GPU/step observed at `3,600` instances = `0.70 ms/GPU/step`) with fused `multi_tensor_apply_kernel` (~`1–2 ms/step` saved, zero math change).
+3. **Remove per-step GPU NCCL drain in `sync_stop_requested()`** — currently costs `2.64 ms/call` (`3.03 ms` med, `4.88 ms` max) plus an extra `D2H` + `H2D` between `optimizer_step` and the next step; moving stop-flag coordination off the CUDA stream (e.g. only when signals occur / periodically / Gloo) removes a host+NCCL barrier every step.
+4. **DDP `bucket_cap_mb` tuning / opt-in `bf16_compress_hook`** — currently `29` small buckets (`25.19 ms/GPU/step` total `ncclAllReduce`, `11.8%` of kernel time); larger buckets or BF16 gradient compression halves NVLink/NCCL gradient volume for the exposed tail.
+
+### Shared 4-GPU Follow-Up Commands (When Sharing `dgx08` on `≤ 4 GPUs`)
+
+Scripts remain defaulted to `≤ 4` GPUs (`--gres=gpu:b300:4 --cpus-per-task=32` in [bench_bs_sweep.sbatch](file:///home/carruc/repos/pavullmo/scripts/curiosity/bench_bs_sweep.sbatch), `--gres=gpu:b300:1 --cpus-per-task=8` in [profile_nsys_b300.sbatch](file:///home/carruc/repos/pavullmo/scripts/curiosity/profile_nsys_b300.sbatch), auto-detected via `detect_allocated_gpus` in [common.sh](file:///home/carruc/repos/pavullmo/scripts/curiosity/common.sh)):
 
 ```bash
-cd "$HOME/pavullmo"
+cd "$HOME/pavullmo" && git pull --ff-only
 mkdir -p "$HOME/logs/slurm"
-sbatch -o "$HOME/logs/slurm/bs-sweep-p0p1-%j.out" scripts/curiosity/bench_bs_sweep.sbatch
-```
 
-2. **P2: 8× B300 DDP `nsys` Profile at `BS=64`** (measures NCCL gradient all-reduce + `BatchedMuon` `all_gather` overlap):
+# Sequential <=4-GPU follow-ups (if sharing node with a 4-GPU teammate job)
+J1=$(sbatch --parsable --export=ALL,BATCH_SIZE=64 \
+  -o "$HOME/logs/slurm/nsys-1gpu-bs64-p0p1-%j.out" scripts/curiosity/profile_nsys_b300.sbatch)
+J2=$(sbatch --parsable --dependency=afterany:${J1} \
+  -o "$HOME/logs/slurm/bs-sweep-4gpu-p0p1-%j.out" scripts/curiosity/bench_bs_sweep.sbatch)
+J3=$(sbatch --parsable --dependency=afterany:${J2} \
+  --gres=gpu:b300:4 --cpus-per-task=32 --export=ALL,BATCH_SIZE=64 \
+  -o "$HOME/logs/slurm/nsys-4gpu-bs64-p0p1-%j.out" scripts/curiosity/profile_nsys_b300.sbatch)
 
-```bash
-sbatch --gres=gpu:b300:8 --cpus-per-task=64 --export=ALL,NPROC_PER_NODE=8,BATCH_SIZE=64 \
-  -o "$HOME/logs/slurm/nsys-ddp-bs64-p0p1-%j.out" scripts/curiosity/profile_nsys_b300.sbatch
-```
-
-3. **Optional 1× B300 `nsys` Verification at `BS=64`** (apples-to-apples vs `job 15948`):
-
-```bash
-sbatch --export=ALL,BATCH_SIZE=64 \
-  -o "$HOME/logs/slurm/nsys-1gpu-bs64-p0p1-%j.out" scripts/curiosity/profile_nsys_b300.sbatch
+echo "Submitted sequential <=4-GPU chain: J1=$J1 -> J2=$J2 -> J3=$J3"
+squeue --me
 ```

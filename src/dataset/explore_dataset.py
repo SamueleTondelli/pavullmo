@@ -120,6 +120,18 @@ def measure_document(text: str, url: object) -> dict[str, int | float | str]:
     }
 
 
+PROFILE_FIELDS: tuple[tuple[str, pa.DataType], ...] = (
+    ("character_count", pa.int64()),
+    ("word_count", pa.int64()),
+    ("line_count", pa.int64()),
+    ("url_domain", pa.string()),
+    ("digit_ratio", pa.float64()),
+    ("uppercase_ratio", pa.float64()),
+    ("symbol_ratio", pa.float64()),
+    ("repeated_line_ratio", pa.float64()),
+)
+
+
 def add_profile_columns(table: pa.Table) -> pa.Table:
     if "text" not in table.column_names:
         raise ValueError("input Parquet file must contain a 'text' column")
@@ -139,10 +151,10 @@ def add_profile_columns(table: pa.Table) -> pa.Table:
             unit="docs",
         )
     ]
-    for name in measurements[0] if measurements else ():
+    for name, arrow_type in PROFILE_FIELDS:
         table = table.append_column(
             name,
-            pa.array(measurement[name] for measurement in measurements),
+            pa.array([measurement[name] for measurement in measurements], type=arrow_type),
         )
     return table
 
@@ -167,7 +179,12 @@ def warning_expression(name: str) -> str:
     return f"{field} {operator} {threshold}"
 
 
-def make_plots(connection: duckdb.DuckDBPyConnection, output_dir: Path) -> None:
+def make_plots(
+    connection: duckdb.DuckDBPyConnection,
+    output_dir: Path,
+    *,
+    available_columns: set[str],
+) -> None:
     word_counts = [
         row[0]
         for row in connection.execute(
@@ -177,7 +194,11 @@ def make_plots(connection: duckdb.DuckDBPyConnection, output_dir: Path) -> None:
     upper_limit = connection.execute(
         "SELECT quantile_cont(word_count, 0.99) FROM documents"
     ).fetchone()[0]
-    central_counts = [value for value in word_counts if value <= upper_limit]
+    central_counts = (
+        [value for value in word_counts if value <= upper_limit]
+        if upper_limit is not None
+        else []
+    )
 
     figure, axis = plt.subplots(figsize=(8, 4.5))
     axis.hist(central_counts, bins=50, color="#3572A5", edgecolor="white")
@@ -207,12 +228,16 @@ def make_plots(connection: duckdb.DuckDBPyConnection, output_dir: Path) -> None:
     figure.savefig(output_dir / "top_domains.png", dpi=160)
     plt.close(figure)
 
-    language_scores = [
-        row[0]
-        for row in connection.execute(
-            "SELECT language_score FROM documents WHERE language_score IS NOT NULL"
-        ).fetchall()
-    ]
+    language_scores = (
+        [
+            row[0]
+            for row in connection.execute(
+                "SELECT language_score FROM documents WHERE language_score IS NOT NULL"
+            ).fetchall()
+        ]
+        if "language_score" in available_columns
+        else []
+    )
     if language_scores:
         figure, axis = plt.subplots(figsize=(8, 4.5))
         axis.hist(language_scores, bins=40, color="#7B2CBF", edgecolor="white")
@@ -226,9 +251,13 @@ def make_plots(connection: duckdb.DuckDBPyConnection, output_dir: Path) -> None:
     warning_rows = []
     total = connection.execute("SELECT count(*) FROM documents").fetchone()[0]
     for name in WARNING_THRESHOLDS:
-        count = connection.execute(
-            f"SELECT count(*) FROM documents WHERE {warning_expression(name)}"
-        ).fetchone()[0]
+        field = WARNING_THRESHOLDS[name][0]
+        if field not in available_columns:
+            count = 0
+        else:
+            count = connection.execute(
+                f"SELECT count(*) FROM documents WHERE {warning_expression(name)}"
+            ).fetchone()[0]
         warning_rows.append((name, count, 100 * safe_ratio(count, total)))
 
     figure, axis = plt.subplots(figsize=(9, 4.8))
@@ -248,9 +277,13 @@ def make_plots(connection: duckdb.DuckDBPyConnection, output_dir: Path) -> None:
     )
 
 
-def build_summary(connection: duckdb.DuckDBPyConnection) -> dict[str, object]:
+def build_summary(
+    connection: duckdb.DuckDBPyConnection, *, has_language_score: bool
+) -> dict[str, object]:
+    lang_mean_expr = "avg(language_score)" if has_language_score else "CAST(NULL AS DOUBLE)"
+    lang_min_expr = "min(language_score)" if has_language_score else "CAST(NULL AS DOUBLE)"
     row = connection.execute(
-        """
+        f"""
         SELECT
             count(*) AS documents,
             sum(word_count) AS words,
@@ -261,8 +294,8 @@ def build_summary(connection: duckdb.DuckDBPyConnection) -> dict[str, object]:
             quantile_cont(word_count, 0.99) AS p99_words,
             max(word_count) AS max_words,
             count(DISTINCT nullif(url_domain, '')) AS domains,
-            avg(language_score) AS mean_language_score,
-            min(language_score) AS min_language_score
+            {lang_mean_expr} AS mean_language_score,
+            {lang_min_expr} AS min_language_score
         FROM documents
         """
     ).fetchone()
@@ -286,10 +319,15 @@ def explore(input_path: Path, output_dir: Path, overwrite: bool) -> None:
     profiled_path = output_dir / "profiled_documents.parquet"
     pq.write_table(table, profiled_path, compression="zstd")
 
+    available_columns = set(table.column_names)
+    has_language_score = "language_score" in available_columns
+    id_expr = "id" if "id" in available_columns else "CAST(NULL AS VARCHAR) AS id"
+    url_expr = "url" if "url" in available_columns else "CAST(NULL AS VARCHAR) AS url"
+
     connection = duckdb.connect()
-    connection.from_parquet(str(profiled_path)).create_view("documents")
     try:
-        summary = build_summary(connection)
+        connection.register("documents", table)
+        summary = build_summary(connection, has_language_score=has_language_score)
         (output_dir / "summary.json").write_text(
             json.dumps(summary, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
@@ -311,8 +349,8 @@ def explore(input_path: Path, output_dir: Path, overwrite: bool) -> None:
 
         headers, rows = query_rows(
             connection,
-            """
-            SELECT id, url, word_count, character_count,
+            f"""
+            SELECT {id_expr}, {url_expr}, word_count, character_count,
                    substr(replace(text, chr(10), ' '), 1, 240) AS preview
             FROM documents
             ORDER BY word_count DESC
@@ -320,7 +358,7 @@ def explore(input_path: Path, output_dir: Path, overwrite: bool) -> None:
             """,
         )
         write_csv(output_dir / "longest_documents.csv", headers, rows)
-        make_plots(connection, output_dir)
+        make_plots(connection, output_dir, available_columns=available_columns)
     finally:
         connection.close()
 

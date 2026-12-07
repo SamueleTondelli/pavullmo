@@ -106,9 +106,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 
 def byte_allocations(total: int, weights: dict[str, float]) -> dict[str, int]:
+    if any(weight < 0 for weight in weights.values()):
+        raise ValueError(f"mixture weights must be non-negative: {weights}")
     keys = list(weights)
+    positive_keys = [key for key in keys if weights[key] > 0]
+    if not positive_keys:
+        raise ValueError(f"mixture weights must include a positive weight: {weights}")
     result = {key: int(total * weights[key]) for key in keys}
-    result[keys[-1]] += total - sum(result.values())
+    result[positive_keys[-1]] += total - sum(result.values())
     return result
 
 
@@ -164,6 +169,13 @@ def materialized_text_iterator(
     stats["sources"] = source_stats
 
     for source, target in targets.items():
+        if target == 0:
+            source_stats[source] = {
+                "target_bytes": 0,
+                "actual_bytes": 0,
+                "chunks": 0,
+            }
+            continue
         directory = documents_dir / 'train' / source
         records = manifest['partitions']['train'][source]['files']
         if {p.name for p in directory.glob('part-*.parquet')} != {r['file'] for r in records}:
@@ -198,6 +210,8 @@ def materialized_text_iterator(
 
 def chunk_text_by_utf8_bytes(text: str, max_bytes: int) -> Iterator[str]:
     """Split long documents cleanly within SentencePiece's UTF-8 byte sentence limit."""
+    if max_bytes <= 0:
+        raise ValueError("max_bytes must be positive")
     if len(text.encode("utf-8")) <= max_bytes:
         yield text
         return
@@ -226,8 +240,10 @@ def chunk_text_by_utf8_bytes(text: str, max_bytes: int) -> Iterator[str]:
                     while end > pos and (raw[end] & 0xC0) == 0x80:
                         end -= 1
                     if end == pos:
-                        # Advance past one multi-byte character if max_bytes < 4.
-                        end = min(pos + max_bytes, len(raw))
+                        # Advance over one complete multi-byte UTF-8 character if max_bytes < 4.
+                        end = pos + 1
+                        while end < len(raw) and (raw[end] & 0xC0) == 0x80:
+                            end += 1
                 piece = raw[pos:end].decode("utf-8").strip()
                 if piece:
                     yield piece
@@ -313,12 +329,13 @@ def main(argv: Sequence[str] | None = None) -> None:
     if (
         args.vocab_size <= 0
         or args.byte_budget <= 0
-        or args.max_sentence_length <= 0
         or args.num_threads <= 0
     ):
         raise ValueError(
-            "--vocab-size, --byte-budget, --max-sentence-length, and --num-threads must be positive"
+            "--vocab-size, --byte-budget, and --num-threads must be positive"
         )
+    if args.max_sentence_length < 4:
+        raise ValueError("--max-sentence-length must be at least 4")
     if args.documents_dir is not None and args.parquet_dir is not None:
         raise ValueError("specify at most one of --documents-dir or --parquet-dir")
     if not 0 <= args.val_holdout_permille < 1_000:

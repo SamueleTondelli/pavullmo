@@ -48,7 +48,7 @@ class ModalTensorBoardTests(unittest.TestCase):
             ]
             self.assertEqual(dashboard.ensure_tensorboard("results"), "https://new")
             self.assertEqual(dashboard.ensure_tensorboard("results"), "https://new")
-            create.assert_called_once_with("results")
+            create.assert_called_once_with("results", public=False)
             create.return_value.deploy.assert_called_once_with()
 
     def test_restart_redeploys_updated_code_at_the_existing_identity(self):
@@ -56,7 +56,7 @@ class ModalTensorBoardTests(unittest.TestCase):
                 patch.object(dashboard, "_create_dashboard") as create:
             lookup.return_value.get_web_url.return_value = "https://existing"
             self.assertEqual(dashboard.ensure_tensorboard("results", restart=True), "https://existing")
-            create.assert_called_once_with("results")
+            create.assert_called_once_with("results", public=False)
             create.return_value.deploy.assert_called_once_with(strategy="recreate")
 
     def test_unrelated_lookup_errors_do_not_trigger_deployment(self):

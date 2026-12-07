@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import random
 from contextlib import nullcontext
@@ -66,30 +67,35 @@ def validation_loss(
     loss_sum = 0.0
     token_count = 0
 
-    for input_ids, targets in validation_loader:
-        input_ids = input_ids.to(device, non_blocking=True)
-        targets = targets.to(device, non_blocking=True)
+    try:
+        for input_ids, targets in validation_loader:
+            input_ids = input_ids.to(device, non_blocking=True)
+            targets = targets.to(device, non_blocking=True)
 
-        autocast_context = (
-            torch.autocast(device_type="cuda", dtype=torch.bfloat16)
-            if device.type == "cuda" and torch.cuda.is_bf16_supported()
-            else nullcontext()
-        )
-        with autocast_context:
-            logits = model(input_ids)
-            loss = F.cross_entropy(
-                logits.reshape(-1, logits.size(-1)),
-                targets.reshape(-1),
-                reduction="sum",
+            autocast_context = (
+                torch.autocast(device_type="cuda", dtype=torch.bfloat16)
+                if device.type == "cuda" and torch.cuda.is_bf16_supported()
+                else nullcontext()
             )
+            with autocast_context:
+                logits = model(input_ids)
+                loss = F.cross_entropy(
+                    logits.reshape(-1, logits.size(-1)),
+                    targets.reshape(-1),
+                    reduction="sum",
+                )
 
-        loss_sum += loss.item()
-        token_count += targets.numel()
+            loss_sum += loss.item()
+            token_count += targets.numel()
+    finally:
+        model.train(was_training)
 
-    model.train(was_training)
     if token_count == 0:
         raise RuntimeError("validation loader did not produce any tokens")
-    return loss_sum / token_count
+    result = loss_sum / token_count
+    if not math.isfinite(result):
+        raise FloatingPointError(f"non-finite validation loss: {result}")
+    return result
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -115,9 +121,15 @@ def main() -> None:
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(SEED)
 
-    model, _, sequence_length = load_model(args.model, device, checkpoint=args.checkpoint)
+    model, vocab_size, sequence_length = load_model(args.model, device, checkpoint=args.checkpoint)
 
     validation_dataset = TokenBlockDataset(args.dataset.expanduser(), sequence_length)
+    dataset_vocab_size = validation_dataset.metadata.get("tokenizer", {}).get("vocab_size")
+    if dataset_vocab_size is not None and int(dataset_vocab_size) != vocab_size:
+        raise ValueError(
+            f"dataset vocabulary size {dataset_vocab_size} does not match "
+            f"model vocabulary size {vocab_size}"
+        )
 
     validation_loader = build_loader(validation_dataset, shuffle=False)
 

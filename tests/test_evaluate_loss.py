@@ -114,6 +114,56 @@ class EvaluationTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "did not produce any tokens"):
             evaluate_loss.validation_loss(model, [], torch.device("cpu"))
 
+    def test_vocab_mismatch_model_mode_restored_on_error_and_nonfinite_rejected(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            config = ModelConfig(vocab_size=16, n_blocks=1, embed_dim=8,
+                                 attn_heads=2, ffn_dim=16, seq_len=4)
+            model = DecoderTransformer(config).eval()
+            (root / "checkpoints").mkdir()
+            torch.save({
+                "format_version": 1,
+                "full_state": False,
+                "config_toml": dump_toml({"model": config.to_dict()}),
+                "trainer_state": {"model": model.state_dict()},
+            }, root / "checkpoints/step_00000001.pt")
+
+            val_dir = validation_artifact(root / "validation")
+            metadata = json.loads((val_dir / "metadata.json").read_text(encoding="utf-8"))
+            metadata["tokenizer"] = {"vocab_size": 32}
+            (val_dir / "metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
+
+            with patch("sys.argv", ["evaluate_loss", "--model", str(root), "--dataset", str(val_dir)]), \
+                 patch.object(evaluate_loss.torch.cuda, "is_available", return_value=False):
+                with self.assertRaisesRegex(ValueError, "vocabulary size"):
+                    evaluate_loss.main()
+
+        class FailingModel(torch.nn.Module):
+            def forward(self, _input_ids: torch.Tensor) -> torch.Tensor:
+                raise RuntimeError("boom")
+
+        failing = FailingModel()
+        failing.train(True)
+        with self.assertRaisesRegex(RuntimeError, "boom"):
+            evaluate_loss.validation_loss(
+                failing,
+                [(torch.tensor([[1, 2]]), torch.tensor([[2, 3]]))],
+                torch.device("cpu"),
+            )
+        self.assertTrue(failing.training)
+
+        class NanModel(torch.nn.Module):
+            def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+                return torch.full((input_ids.size(0), input_ids.size(1), 4), float("nan"))
+
+        nan_model = NanModel()
+        with self.assertRaisesRegex(FloatingPointError, "non-finite validation loss"):
+            evaluate_loss.validation_loss(
+                nan_model,
+                [(torch.tensor([[1, 2]]), torch.tensor([[2, 3]]))],
+                torch.device("cpu"),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

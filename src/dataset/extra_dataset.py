@@ -192,7 +192,7 @@ def run(args, *, catalog_loader=discover, downloader=download_shard, predictor=N
                      accepted_in_completed_batches=sum(b['accepted_documents'] for b in state['batches']),
                      clean_text_bytes=sum(b['text_bytes'] for b in state['batches']))
         if state.get('active_shard') and (root/'dedup.sqlite').exists():
-            db=sqlite3.connect(f'file:{root / "dedup.sqlite"}?mode=ro',uri=True)
+            db=sqlite3.connect(f'{(root / "dedup.sqlite").as_uri()}?mode=ro',uri=True)
             try:
                 row=db.execute('SELECT rows_done FROM progress WHERE shard=?',(state['active_shard'],)).fetchone()
                 summary['active_shard_documents_checked']=row[0] if row else 0
@@ -250,12 +250,14 @@ def run(args, *, catalog_loader=discover, downloader=download_shard, predictor=N
             atomic_json(state_path,state)
         state.pop('error',None)
         (root/'raw').mkdir(exist_ok=True)
-        baseline=sqlite3.connect(f'file:{exclude / "dedup.sqlite"}?mode=ro',uri=True)
-        dedup=c.GlobalDeduplicator(root/'dedup.sqlite',resume=(root/'dedup.sqlite').exists())
-        dedup.db.execute('CREATE TABLE IF NOT EXISTS decisions (shard TEXT,row_number INTEGER,source TEXT,hash TEXT,accepted INTEGER,signals TEXT,PRIMARY KEY(shard,row_number))')
-        dedup.db.execute('CREATE TABLE IF NOT EXISTS progress (shard TEXT PRIMARY KEY,rows_done INTEGER)')
-        dedup.db.commit()
+        baseline=None
+        dedup=None
         try:
+            baseline=sqlite3.connect(f'{(exclude / "dedup.sqlite").as_uri()}?mode=ro',uri=True)
+            dedup=c.GlobalDeduplicator(root/'dedup.sqlite',resume=(root/'dedup.sqlite').exists())
+            dedup.db.execute('CREATE TABLE IF NOT EXISTS decisions (shard TEXT,row_number INTEGER,source TEXT,hash TEXT,accepted INTEGER,signals TEXT,PRIMARY KEY(shard,row_number))')
+            dedup.db.execute('CREATE TABLE IF NOT EXISTS progress (shard TEXT PRIMARY KEY,rows_done INTEGER)')
+            dedup.db.commit()
             if predictor is None: predictor,_=c.quality_predictor(model_dir)
             processed=0; stalled=0; keys=list(c.SOURCES)
             while processed < args.max_shards and stalled < len(keys):
@@ -292,7 +294,10 @@ def run(args, *, catalog_loader=discover, downloader=download_shard, predictor=N
             state['error']=str(error);atomic_json(state_path,state)
             raise
         finally:
-            baseline.close();dedup.close()
+            if baseline is not None:
+                baseline.close()
+            if dedup is not None:
+                dedup.close()
         print(json.dumps(dict(status=state['status'],download_bytes_reserved=state['download_bytes_reserved'],
                              download_limit_bytes=state['download_limit_bytes'],output=str(root)),indent=2))
 

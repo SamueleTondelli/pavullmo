@@ -33,11 +33,26 @@ def gradient_group_name(parameter_name: str) -> str:
     return "other"
 
 
+def norm_subgroup_name(parameter_name: str) -> str | None:
+    """Split RMSNorm parameters into qk_norm, block_norm, or final_norm."""
+    if ".q_norm." in parameter_name or ".k_norm." in parameter_name:
+        return "qk_norm"
+    if ".attn_norm." in parameter_name or ".ffn_norm." in parameter_name:
+        return "block_norm"
+    if parameter_name == "norm.weight":
+        return "final_norm"
+    return None
+
+
 def parameter_functional_groups(parameter_name: str) -> tuple[str, ...]:
-    """Return disjoint group plus combined attention_qkv rollup when split."""
+    """Return disjoint group plus QKV and norm subtype rollups."""
     group = gradient_group_name(parameter_name)
     if group in {"attention_query", "attention_key", "attention_value"}:
         return (group, "attention_qkv")
+    if group == "norms":
+        subgroup = norm_subgroup_name(parameter_name)
+        if subgroup is not None:
+            return (group, subgroup)
     return (group,)
 
 
@@ -230,6 +245,9 @@ def compute_update_diagnostics(
         metrics[f"{bucket}/angular_step"] = angular_step
         metrics[f"{bucket}/first_order_descent"] = first_order_descent
         metrics[f"{bucket}/grad_update_cosine"] = _clamp_cos(first_order_descent, g_norm, d_norm)
+        if bucket.startswith("parameter_groups/"):
+            grp_name = bucket.removeprefix("parameter_groups/")
+            metrics[f"invariances/{grp_name}/grad_x_weight_norm"] = g_norm * w_norm
     return metrics
 
 
@@ -750,3 +768,193 @@ def compute_hessian_sharpness(
         model.train(was_training)
 
     return metrics
+
+
+@torch.no_grad()
+def compute_activation_and_sink_diagnostics(
+    model: torch.nn.Module,
+    batch: tuple[torch.Tensor, torch.Tensor],
+    *,
+    prev_hidden: Sequence[torch.Tensor] | None = None,
+    init_hidden: Sequence[torch.Tensor] | None = None,
+    bos_id: int = 1,
+) -> tuple[dict[str, float], list[torch.Tensor]]:
+    """Run an eager probe pass for coordinate-check, residual growth, and attention sinks."""
+    first_param = next(model.parameters(), None)
+    if first_param is None:
+        return {}, []
+    device = first_param.device
+    inputs = batch[0].to(device)
+    batch_size, seq_len = inputs.shape
+    if batch_size <= 0 or seq_len <= 0:
+        return {}, []
+
+    residual_kind = getattr(model, "residual_kind", "standard")
+    n_blocks = len(model.layers)
+    hidden_slots: list[torch.Tensor | None] = [None] * (n_blocks + 1)
+    attn_inputs: list[torch.Tensor | None] = [None] * n_blocks
+    attn_outs: list[torch.Tensor | None] = [None] * n_blocks
+    ffn_outs: list[torch.Tensor | None] = [None] * n_blocks
+    handles: list[Any] = []
+
+    def _capture_hidden(idx: int, reduce_streams: bool = False):
+        def _hook(_mod: torch.nn.Module, _args: tuple[Any, ...], output: torch.Tensor) -> None:
+            tensor = output.detach()
+            if reduce_streams and tensor.ndim == 4:
+                tensor = tensor.mean(dim=-2)
+            hidden_slots[idx] = tensor
+
+        return _hook
+
+    def _capture_sublayer(in_list: list[torch.Tensor | None] | None, out_list: list[torch.Tensor | None], idx: int):
+        def _hook(_mod: torch.nn.Module, args: tuple[Any, ...], output: torch.Tensor) -> None:
+            if in_list is not None and args:
+                in_list[idx] = args[0].detach()
+            out_list[idx] = output.detach()
+
+        return _hook
+
+    was_training = model.training
+    model.eval()
+    try:
+        handles.append(model.embeddings.register_forward_hook(_capture_hidden(0)))
+        for idx, layer in enumerate(model.layers):
+            handles.append(layer.attn.register_forward_hook(_capture_sublayer(attn_inputs, attn_outs, idx)))
+            handles.append(layer.ffn.register_forward_hook(_capture_sublayer(None, ffn_outs, idx)))
+            if residual_kind == "standard":
+                handles.append(layer.register_forward_hook(_capture_hidden(idx + 1)))
+            elif residual_kind == "mhc":
+                handles.append(model.mhc_ffn_layers[idx].register_forward_hook(_capture_hidden(idx + 1, reduce_streams=True)))
+        if residual_kind == "block_attnres":
+            for idx in range(1, n_blocks):
+                handles.append(model.attnres_attn_gates[idx].register_forward_hook(_capture_hidden(idx)))
+            handles.append(model.attnres_final_gate.register_forward_hook(_capture_hidden(n_blocks)))
+
+        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
+            logits = model(inputs)
+    finally:
+        for handle in handles:
+            handle.remove()
+        model.train(was_training)
+
+    hidden_states = [slot for slot in hidden_slots if slot is not None]
+    metrics: dict[str, float] = {}
+    layer_rms: list[float] = []
+    spikiness_vals: list[float] = []
+    coord_slices: list[torch.Tensor] = []
+
+    slice_b = min(2, batch_size)
+    slice_s = min(256, seq_len)
+    for idx, h in enumerate(hidden_states):
+        h_f = h.float()
+        rms_val = float(h_f.square().mean().sqrt().item())
+        max_abs = float(h_f.abs().max().item())
+        layer_rms.append(rms_val)
+        spikiness_vals.append(max_abs / max(rms_val, 1e-12))
+        metrics[f"activation/layer_{idx}/rms"] = rms_val
+        coord_slices.append(h_f[:slice_b, :slice_s, :].cpu())
+
+    if layer_rms:
+        metrics["activation/residual_growth_ratio"] = layer_rms[-1] / max(layer_rms[0], 1e-12)
+        metrics["activation/max_spikiness"] = max(spikiness_vals)
+
+    sub_ratios: list[float] = []
+    for idx in range(min(n_blocks, len(layer_rms))):
+        a_out = attn_outs[idx]
+        f_out = ffn_outs[idx]
+        if a_out is not None and f_out is not None:
+            a_rms = float(a_out.float().square().mean().sqrt().item())
+            f_rms = float(f_out.float().square().mean().sqrt().item())
+            sub_ratios.append(0.5 * (a_rms + f_rms) / max(layer_rms[idx], 1e-12))
+    if sub_ratios:
+        metrics["activation/mean_sublayer_ratio"] = sum(sub_ratios) / len(sub_ratios)
+
+    if prev_hidden is not None and len(prev_hidden) == len(coord_slices) and all(
+        c.shape == p.shape for c, p in zip(coord_slices, prev_hidden)
+    ):
+        step_ratios = [
+            float((c - p).square().mean().sqrt().item()) / max(float(p.square().mean().sqrt().item()), 1e-12)
+            for c, p in zip(coord_slices, prev_hidden)
+        ]
+        if step_ratios:
+            metrics["coord_check/step_delta_h_ratio_mean"] = sum(step_ratios) / len(step_ratios)
+
+    if init_hidden is not None and len(init_hidden) == len(coord_slices) and all(
+        c.shape == i0.shape for c, i0 in zip(coord_slices, init_hidden)
+    ):
+        cum_ratios = [
+            float((c - i0).square().mean().sqrt().item()) / max(float(i0.square().mean().sqrt().item()), 1e-12)
+            for c, i0 in zip(coord_slices, init_hidden)
+        ]
+        if cum_ratios:
+            metrics["coord_check/cum_delta_h_ratio_mean"] = sum(cum_ratios) / len(cum_ratios)
+            metrics["coord_check/layer_0/cum_delta_h_ratio"] = cum_ratios[0]
+            metrics["coord_check/layer_mid/cum_delta_h_ratio"] = cum_ratios[len(cum_ratios) // 2]
+            metrics["coord_check/layer_last/cum_delta_h_ratio"] = cum_ratios[-1]
+
+    logits_f = logits.float()
+    logits_centered = logits_f - logits_f.mean(dim=-1, keepdim=True)
+    metrics["activation/logits_rms"] = float(logits_f.square().mean().sqrt().item())
+    metrics["activation/logits_centered_rms"] = float(logits_centered.square().mean().sqrt().item())
+    metrics["activation/logits_max_abs"] = float(logits_f.abs().max().item())
+    metrics["activation/logits_logsumexp_mean"] = float(torch.logsumexp(logits_f, dim=-1).mean().item())
+
+    small_inputs = inputs[:slice_b]
+    causal_mask = torch.triu(
+        torch.ones((seq_len, seq_len), device=device, dtype=torch.bool), diagonal=1,
+    )
+    bos_positions = [
+        (b_idx, k_idx)
+        for b_idx in range(slice_b)
+        for k_idx in range(1, seq_len - 1)
+        if int(small_inputs[b_idx, k_idx].item()) == bos_id
+    ]
+    layer_max_logits: list[float] = []
+    pos0_head_means: list[torch.Tensor] = []
+    vnorm_ratios: list[float] = []
+    bos_masses: list[float] = []
+
+    model.eval()
+    try:
+        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
+            for idx, layer in enumerate(model.layers):
+                x_attn = attn_inputs[idx]
+                if x_attn is None:
+                    continue
+                attn_mod = layer.attn
+                q, k, v = attn_mod.project_qkv(x_attn[:slice_b])
+                num_heads = q.size(1)
+                num_kv_heads = k.size(1)
+                k_exp = k.repeat_interleave(num_heads // num_kv_heads, dim=1) if num_kv_heads != num_heads else k
+                scores = torch.matmul(q.float(), k_exp.float().transpose(-2, -1)) / math.sqrt(q.size(-1))
+                masked_scores = scores.masked_fill(causal_mask, float("-inf"))
+                max_logit = float(scores.masked_fill(causal_mask, 0.0).abs().max().item())
+                layer_max_logits.append(max_logit)
+                if seq_len >= 2:
+                    probs = F.softmax(masked_scores, dim=-1)
+                    pos0_head_means.append(probs[:, :, 1:, 0].mean(dim=(0, 2)).cpu())
+                    v_norms = v.float().norm(dim=-1)
+                    v_pos0 = float(v_norms[:, :, 0].mean().item())
+                    v_med = float(v_norms[:, :, 1:].median().item())
+                    vnorm_ratios.append(v_pos0 / max(v_med, 1e-12))
+                    for b_idx, k_idx in bos_positions:
+                        bos_masses.append(float(probs[b_idx, :, k_idx + 1 :, k_idx].mean().item()))
+    finally:
+        model.train(was_training)
+
+    if layer_max_logits:
+        metrics["attention/max_logit_global"] = max(layer_max_logits)
+        metrics["attention/max_logit_layer_0"] = layer_max_logits[0]
+        metrics["attention/max_logit_layer_mid"] = layer_max_logits[len(layer_max_logits) // 2]
+        metrics["attention/max_logit_layer_last"] = layer_max_logits[-1]
+    if pos0_head_means:
+        all_heads = torch.cat(pos0_head_means, dim=0)
+        metrics["attention/sink_pos0_mean"] = float(all_heads.mean().item())
+        metrics["attention/sink_head_frac_0.1"] = float((all_heads > 0.1).float().mean().item())
+        metrics["attention/sink_head_frac_0.3"] = float((all_heads > 0.3).float().mean().item())
+    if vnorm_ratios:
+        metrics["attention/sink_vnorm_ratio"] = sum(vnorm_ratios) / len(vnorm_ratios)
+    if bos_masses:
+        metrics["attention/bos_midseq_mass"] = sum(bos_masses) / len(bos_masses)
+
+    return metrics, coord_slices

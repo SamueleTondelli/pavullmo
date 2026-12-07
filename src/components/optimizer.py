@@ -25,6 +25,8 @@ def _adjust_lr(
         adjusted_ratio = math.sqrt(max(1.0, rows / cols))
     elif adjust_lr_fn == "match_rms_adamw":
         adjusted_ratio = 0.2 * math.sqrt(max(rows, cols))
+    elif adjust_lr_fn == "spectral_mup":
+        adjusted_ratio = math.sqrt(rows / cols)
     else:
         adjusted_ratio = 1.0
     return lr * adjusted_ratio
@@ -102,6 +104,33 @@ def _apply_muon_bucket_update(
     torch._foreach_add_(params, list(ortho.unbind(0)), alpha=-adjusted_lr)
 
 
+def _apply_muon_hyperball_bucket_update(
+    params: list[torch.Tensor],
+    ortho_wide: torch.Tensor,
+    *,
+    radii: list[float],
+    tall: bool,
+    lr: float,
+    eps: float,
+) -> None:
+    """Update matrices on a fixed Frobenius sphere of radius R = ||W_0||_F."""
+    if lr == 0.0 or not params:
+        return
+    ortho = ortho_wide.transpose(-2, -1) if tall else ortho_wide
+    ortho_f = ortho.float()
+    u_norms = ortho_f.flatten(1).norm(dim=1).clamp_min(eps)
+    w_f = torch.stack([p.detach().float() for p in params], dim=0)
+    r_vec = torch.tensor(radii, device=w_f.device, dtype=torch.float32)
+    w_new = w_f - (lr * r_vec / u_norms).view(-1, 1, 1) * ortho_f
+    w_new_norms = w_new.flatten(1).norm(dim=1).clamp_min(eps)
+    proj_scale = torch.where(
+        r_vec > 0.0, r_vec / w_new_norms, torch.ones_like(r_vec),
+    ).view(-1, 1, 1)
+    w_proj = (w_new * proj_scale).to(dtype=params[0].dtype)
+    for param, updated in zip(params, w_proj.unbind(0)):
+        param.copy_(updated)
+
+
 class BatchedMuon(torch.optim.Muon):
     """Shape-batched and optionally DDP-sharded Muon with checkpoint parity.
 
@@ -123,9 +152,15 @@ class BatchedMuon(torch.optim.Muon):
         eps: float = 1e-7,
         ns_steps: int = 5,
         adjust_lr_fn: str | None = None,
+        hyperball: bool = False,
         *,
         distributed: DistributedContext | None = None,
     ) -> None:
+        base_adjust_lr_fn = (
+            adjust_lr_fn
+            if adjust_lr_fn in (None, "original", "match_rms_adamw")
+            else "match_rms_adamw"
+        )
         super().__init__(
             params,
             lr=lr,
@@ -135,8 +170,13 @@ class BatchedMuon(torch.optim.Muon):
             ns_coefficients=ns_coefficients,
             eps=eps,
             ns_steps=ns_steps,
-            adjust_lr_fn=adjust_lr_fn,
+            adjust_lr_fn=base_adjust_lr_fn,
         )
+        self.defaults["adjust_lr_fn"] = adjust_lr_fn
+        self.defaults["hyperball"] = bool(hyperball)
+        for group in self.param_groups:
+            group["adjust_lr_fn"] = adjust_lr_fn
+            group["hyperball"] = bool(hyperball)
         self._distributed = distributed
 
     def _should_shard_ddp(self) -> bool:
@@ -212,6 +252,12 @@ class BatchedMuon(torch.optim.Muon):
             ns_steps = int(group["ns_steps"])
             eps = float(group["eps"])
             adjust_lr_fn = group["adjust_lr_fn"]
+            hyperball = bool(group.get("hyperball", False))
+            if hyperball:
+                for p in params_with_grad:
+                    self.state[p].setdefault(
+                        "hyperball_radius", float(p.detach().float().norm().item()),
+                    )
 
             updates = _update_momentum_buffers(
                 params_with_grad,
@@ -229,15 +275,25 @@ class BatchedMuon(torch.optim.Muon):
                     if tall:
                         xs = xs.transpose(-2, -1)
                     ortho = _batched_newton_schulz_wide(xs, ns_coefficients, ns_steps, eps)
-                    _apply_muon_bucket_update(
-                        bucket_params,
-                        ortho,
-                        shape=(rows, cols),
-                        tall=tall,
-                        lr=lr,
-                        weight_decay=weight_decay,
-                        adjust_lr_fn=adjust_lr_fn,
-                    )
+                    if hyperball:
+                        _apply_muon_hyperball_bucket_update(
+                            bucket_params,
+                            ortho,
+                            radii=[float(self.state[p]["hyperball_radius"]) for p in bucket_params],
+                            tall=tall,
+                            lr=lr,
+                            eps=eps,
+                        )
+                    else:
+                        _apply_muon_bucket_update(
+                            bucket_params,
+                            ortho,
+                            shape=(rows, cols),
+                            tall=tall,
+                            lr=lr,
+                            weight_decay=weight_decay,
+                            adjust_lr_fn=adjust_lr_fn,
+                        )
                 continue
 
             pending: list[
@@ -291,15 +347,25 @@ class BatchedMuon(torch.optim.Muon):
                 if work is not None:
                     work.wait()
                 ortho = recv_buf[:count]
-                _apply_muon_bucket_update(
-                    bucket_params,
-                    ortho,
-                    shape=shape,
-                    tall=tall,
-                    lr=lr,
-                    weight_decay=weight_decay,
-                    adjust_lr_fn=adjust_lr_fn,
-                )
+                if hyperball:
+                    _apply_muon_hyperball_bucket_update(
+                        bucket_params,
+                        ortho,
+                        radii=[float(self.state[p]["hyperball_radius"]) for p in bucket_params],
+                        tall=tall,
+                        lr=lr,
+                        eps=eps,
+                    )
+                else:
+                    _apply_muon_bucket_update(
+                        bucket_params,
+                        ortho,
+                        shape=shape,
+                        tall=tall,
+                        lr=lr,
+                        weight_decay=weight_decay,
+                        adjust_lr_fn=adjust_lr_fn,
+                    )
         return loss
 
 
@@ -339,6 +405,11 @@ class Optimizer:
         }
         if config.kind == "muon_adamw":
             muon = config.muon
+            if muon.hyperball and muon.weight_decay > 0.0:
+                logger.info(
+                    "Muon Hyperball enabled: hypersphere projection (R=||W_0||_F) replaces decoupled Muon weight decay (ignoring optimizer.muon.weight_decay={}).",
+                    muon.weight_decay,
+                )
             self.optimizers["muon"] = BatchedMuon(
                 self.parameter_groups["muon"],
                 lr=config.lr * muon.lr_multiplier,
@@ -346,6 +417,7 @@ class Optimizer:
                 nesterov=muon.nesterov, eps=muon.eps,
                 ns_steps=muon.ns_iters, ns_coefficients=tuple(muon.ns_coefficients),
                 adjust_lr_fn=muon.adjust_lr_fn,
+                hyperball=muon.hyperball,
                 distributed=distributed,
             )
         self.schedulers = {
@@ -407,8 +479,13 @@ def _parameter_groups(
         if not parameter.requires_grad:
             continue
         is_embedding = id(parameter) in embeddings or name == "embeddings.weight"
+        is_residual_ctrl = (
+            "mhc_" in name or ".mhc" in name or "attnres_" in name or ".attnres" in name
+        )
         if id(parameter) in norms or "_norm." in name or name == "norm.weight":
             norm.append(parameter)
+        elif is_residual_ctrl:
+            no_decay.append(parameter)
         elif is_embedding:
             if config.adamw.decay_embeddings:
                 decay.append(parameter)

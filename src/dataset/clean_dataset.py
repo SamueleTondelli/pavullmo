@@ -39,9 +39,11 @@ try:
         ArtifactBuilder,
         DEFAULT_SHARD_TOKENS,
         DEFAULT_TOKENIZER,
+        atomic_write_text,
         encode_document,
         sha256_file,
         validate_tokenizer,
+        written_source_bytes,
     )
 except ModuleNotFoundError:
     # Also support importing the module from the repository root and test code.
@@ -49,9 +51,11 @@ except ModuleNotFoundError:
         ArtifactBuilder,
         DEFAULT_SHARD_TOKENS,
         DEFAULT_TOKENIZER,
+        atomic_write_text,
         encode_document,
         sha256_file,
         validate_tokenizer,
+        written_source_bytes,
     )
 
 
@@ -216,6 +220,9 @@ def stable_document_id(source: SourceSpec, row: Mapping[str, object]) -> str:
         value = row.get(field)
         if value is not None and str(value).strip():
             return f"{source.key}:{field}:{value}"
+    canonical = row.get("_canonical_document_id")
+    if canonical is not None and str(canonical).strip():
+        return str(canonical).strip()
     text = str(row.get("text", ""))
     return f"{source.key}:text:{hashlib.sha256(text.encode('utf-8')).hexdigest()}"
 
@@ -241,25 +248,22 @@ def alphabetic_ratio(text: str) -> float:
     return sum(char.isalpha() for char in text) / visible if visible else 0.0
 
 
+def _valid_score(score: object, minimum: float) -> bool:
+    if isinstance(score, bool) or not isinstance(score, (int, float)):
+        return False
+    numeric = float(score)
+    return math.isfinite(numeric) and numeric >= minimum
+
+
 def source_metadata_passes(
     source: SourceSpec, row: Mapping[str, object], counters: Counter[str]
 ) -> bool:
     if source.key == "web":
-        score = row.get("language_score")
-        if row.get("language") != "ita" or not isinstance(score, (int, float)):
-            counters["rejected_language"] += 1
-            return False
-        if float(score) < 0.98:
+        if row.get("language") != "ita" or not _valid_score(row.get("language_score"), 0.98):
             counters["rejected_language"] += 1
             return False
     elif source.key == "edu_pdf":
-        score = row.get("full_doc_lid_score")
-        if row.get("full_doc_lid") != "ita_Latn" or not isinstance(
-            score, (int, float)
-        ):
-            counters["rejected_language"] += 1
-            return False
-        if float(score) < 0.90:
+        if row.get("full_doc_lid") != "ita_Latn" or not _valid_score(row.get("full_doc_lid_score"), 0.90):
             counters["rejected_language"] += 1
             return False
     return True
@@ -288,6 +292,7 @@ def paragraph_chunks(text: str, max_characters: int) -> list[str]:
         added = len(paragraph) + (2 if current else 0)
         if current and current_size + added > max_characters:
             flush()
+            added = len(paragraph)
         current.append(paragraph)
         current_size += added
     flush()
@@ -328,6 +333,9 @@ def accepted_chunks(
 
     chunks = paragraph_chunks(text, MAX_CHUNK_CHARACTERS)
     chunks = [chunk for chunk in chunks if len(chunk) >= MIN_CHARACTERS]
+    if not chunks:
+        counters["rejected_short"] += 1
+        return
     if len(chunks) > MAX_CHUNKS_PER_DOCUMENT:
         counters["chunks_omitted_by_document_cap"] += (
             len(chunks) - MAX_CHUNKS_PER_DOCUMENT
@@ -345,7 +353,6 @@ def source_rows(source: SourceSpec, seed: int, buffer_size: int) -> Iterable[dic
         split=source.split,
         streaming=True,
         revision=source.revision,
-        trust_remote_code=True,
     )
     # Full PDFs can be hundreds of thousands of characters long.
     # Holding 10,000 of them in a shuffle reservoir can exhaust local memory;
@@ -608,8 +615,16 @@ def verified_raw_rows(directory, key):
             if 'metadata_json' in row:
                 data = json.loads(row['metadata_json'])
                 data['text'] = row['text']
-                if not data.get('id') and row.get('document_id'):
-                    data['id'] = row['document_id']
+                has_identity = any(
+                    data.get(field) is not None and str(data.get(field)).strip()
+                    for field in ('id', 'identifier', 'url', 'title')
+                )
+                if not has_identity and row.get('document_id'):
+                    doc_id = str(row['document_id'])
+                    if doc_id.startswith(f'{key}:'):
+                        data['_canonical_document_id'] = doc_id
+                    else:
+                        data['id'] = doc_id
                 yield data
             else:
                 yield row
@@ -692,7 +707,7 @@ def materialize_documents(
                 for row in itertools.islice(iterator,limits[key]):
                     text=row.get('text') or ''
                     pending.append(dict(document_id=stable_document_id(source,row),
-                        text=text,metadata_json=json.dumps({k:v for k,v in row.items() if k!='text'},default=str)))
+                        text=text,metadata_json=json.dumps({k:v for k,v in row.items() if k not in ('text', '_canonical_document_id')},default=str)))
                     count+=1
                     if len(pending)==64:
                         writer.write_table(pa.Table.from_pylist(pending,schema=raw_schema))
@@ -703,16 +718,17 @@ def materialize_documents(
             close=getattr(iterator,'close',None)
             if close: close()
         source_info[key]=dict(**provenance,rows=count,hashes={'sample.parquet':sha256_file(directory/'sample.parquet')})
-        (directory/'sample.json').write_text(json.dumps(source_info[key],indent=2)+'\n')
+        atomic_write_text(directory/'sample.json', json.dumps(source_info[key],indent=2)+'\n')
         print(f'Frozen {count} raw {key} documents',flush=True)
     dedup=GlobalDeduplicator(temporary/'dedup.sqlite')
     executor = None
-    if workers > 1:
-        from concurrent.futures import ProcessPoolExecutor
-        import multiprocessing
-        executor = ProcessPoolExecutor(max_workers=workers,mp_context=multiprocessing.get_context('spawn'),
-                                       initializer=initialize_quality_worker,initargs=(str(model_dir),))
+    writers = {}
     try:
+        if workers > 1:
+            from concurrent.futures import ProcessPoolExecutor
+            import multiprocessing
+            executor = ProcessPoolExecutor(max_workers=workers,mp_context=multiprocessing.get_context('spawn'),
+                                           initializer=initialize_quality_worker,initargs=(str(model_dir),))
         with (temporary/'decisions.jsonl').open('w') as decisions:
             for key,source in SOURCES.items():
                 counters=Counter()
@@ -733,21 +749,20 @@ def materialize_documents(
                         normalized_document_hash=doc_hash,accepted=kept,**signals))+'\n')
                 counts[key]=dict(counters)
                 print(f'Cleaned {key}: {counters["accepted"]}/{counters["seen"]} globally unique documents',flush=True)
-        writers={(part,key):MaterializedParquetWriter(temporary/part/key,shard_bytes)
-                 for part in byte_targets for key in SOURCES}
-        try:
-            for doc_hash,key,document_id,chunks_json in dedup.db.execute('SELECT * FROM documents ORDER BY hash'):
-                part=assign_partition(doc_hash,split_seed,holdout_permille)
-                writer=writers[part,key]
-                if writer.total_text_bytes >= byte_targets[part][key]:
-                    continue
-                for chunk_index,text in enumerate(json.loads(chunks_json)):
-                    writer.write(dict(document_id=document_id,chunk_index=chunk_index,source=key,
-                                      text_sha256=normalized_text_hash(text),text=text),len(text.encode()))
-        finally:
-            for writer in writers.values(): writer.close()
+        for part in byte_targets:
+            for key in SOURCES:
+                writers[part, key] = MaterializedParquetWriter(temporary/part/key,shard_bytes)
+        for doc_hash,key,document_id,chunks_json in dedup.db.execute('SELECT * FROM documents ORDER BY hash'):
+            part=assign_partition(doc_hash,split_seed,holdout_permille)
+            writer=writers[part,key]
+            if writer.total_text_bytes >= byte_targets[part][key]:
+                continue
+            for chunk_index,text in enumerate(json.loads(chunks_json)):
+                writer.write(dict(document_id=document_id,chunk_index=chunk_index,source=key,
+                                  text_sha256=normalized_text_hash(text),text=text),len(text.encode()))
     finally:
         if executor is not None: executor.shutdown(wait=True,cancel_futures=True)
+        for writer in writers.values(): writer.close()
         dedup.close()
     partitions={part:{} for part in byte_targets}
     short=[]
@@ -773,7 +788,7 @@ def materialize_documents(
         filter_counters=counts,partitions=partitions,underfilled=short,
         decisions_sha256=sha256_file(temporary/'decisions.jsonl'),
         code_sha256={p:sha256_file(Path(__file__).with_name(p)) for p in ['clean_dataset.py','language_quality.py','prose_quality.py']})
-    (temporary/'manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
+    atomic_write_text(temporary/'manifest.json', json.dumps(manifest,indent=2)+'\n')
     if short and not allow_underfilled:
         raise RuntimeError(f'Candidate budget underfilled {short}; raw data and diagnostics saved in {temporary}. Increase budget or explicitly allow underfilled study pools.')
     safe_replace_directory(output_dir,temporary,overwrite)
@@ -857,14 +872,17 @@ def supplement_documents(documents_dir, raw_documents_dir, output_dir, source_ke
     (evidence/source_key).mkdir(parents=True)
     for name in ('sample.parquet', 'sample.json'):
         shutil.copy2(raw/source_key/name, evidence/source_key/name)
-    dedup = GlobalDeduplicator(temporary/'dedup.sqlite', resume=True)
-    writers = {part: MaterializedParquetWriter(evidence/'new_shards'/part,
-                                               DEFAULT_DOCUMENT_SHARD_BYTES)
-               for part in manifest['partitions']}
+    dedup = None
+    writers = {}
     counters = Counter()
     executor = None
     predictor = None
     try:
+        dedup = GlobalDeduplicator(temporary/'dedup.sqlite', resume=True)
+        for part in manifest['partitions']:
+            writers[part] = MaterializedParquetWriter(
+                evidence/'new_shards'/part, DEFAULT_DOCUMENT_SHARD_BYTES
+            )
         if workers > 1:
             executor = ProcessPoolExecutor(max_workers=workers,
                 mp_context=multiprocessing.get_context('spawn'),
@@ -886,16 +904,17 @@ def supplement_documents(documents_dir, raw_documents_dir, output_dir, source_ke
             for row, chunks, signals in cleaned_rows(rows(), SOURCES[source_key], predictor,
                                                     cleaning['language_threshold'], executor):
                 doc_id = stable_document_id(SOURCES[source_key], row)
-                doc_hash = normalized_text_hash(row['text'])
+                raw_text = row.get("text") if isinstance(row.get("text"), str) else ""
+                doc_hash = normalized_text_hash(raw_text)
                 kept = False
                 if chunks:
-                    kept, reason, doc_hash = dedup.add(source_key, doc_id, row['text'], chunks)
+                    kept, reason, doc_hash = dedup.add(source_key, doc_id, raw_text, chunks)
                     if reason: signals['reasons'].append(reason)
                 counters['seen'] += 1
                 counters['accepted' if kept else 'rejected'] += 1
                 counters.update(signals['reasons'])
                 decisions.write(json.dumps(dict(source=source_key, document_id=doc_id,
-                    text_sha256=hashlib.sha256(row['text'].encode()).hexdigest(),
+                    text_sha256=hashlib.sha256(raw_text.encode()).hexdigest(),
                     normalized_document_hash=doc_hash, accepted=kept, **signals))+'\n')
                 if kept:
                     part = assign_partition(doc_hash, partitioning['seed'],
@@ -919,7 +938,7 @@ def supplement_documents(documents_dir, raw_documents_dir, output_dir, source_ke
     finally:
         if executor is not None: executor.shutdown(wait=True, cancel_futures=True)
         for writer in writers.values(): writer.close()
-        dedup.close()
+        if dedup is not None: dedup.close()
     for part, writer in writers.items():
         record = manifest['partitions'][part][source_key]
         next_index = max((int(Path(f['file']).stem.split('-')[-1]) for f in record['files']), default=-1)+1
@@ -940,7 +959,7 @@ def supplement_documents(documents_dir, raw_documents_dir, output_dir, source_ke
         ordering='Existing accepted documents first, then supplement input order; existing shards unchanged'))
     manifest['underfilled'] = [f'{part}/{key}' for part, sources in manifest['partitions'].items()
         for key, record in sources.items() if record['text_bytes'] < record['target_text_bytes']]
-    (temporary/'manifest.json').write_text(json.dumps(manifest, indent=2)+'\n')
+    atomic_write_text(temporary/'manifest.json', json.dumps(manifest, indent=2)+'\n')
     if manifest['underfilled'] and not allow_underfilled:
         raise RuntimeError(f"Still underfilled {manifest['underfilled']}; saved at {temporary}")
     temporary.rename(output)
@@ -1029,11 +1048,16 @@ def iter_materialized_chunks(
 
 
 def token_allocations(total: int, weights: Mapping[str, float]) -> dict[str, int]:
+    if any(weight < 0 for weight in weights.values()):
+        raise ValueError(f"mixture weights must be non-negative: {weights}")
     if not math.isclose(sum(weights.values()), 1.0):
         raise ValueError(f"mixture weights must sum to one: {weights}")
     keys = list(weights)
+    positive_keys = [key for key in keys if weights[key] > 0]
+    if not positive_keys:
+        raise ValueError(f"mixture weights must include a positive weight: {weights}")
     allocations = {key: int(total * weights[key]) for key in keys}
-    allocations[keys[-1]] += total - sum(allocations.values())
+    allocations[positive_keys[-1]] += total - sum(allocations.values())
     return allocations
 
 
@@ -1083,12 +1107,16 @@ def build_artifact(
     exact_hashes: set[str] = set()
     test_hashes = set(heldout_text_hashes)
     builder = ArtifactBuilder(output_dir, name, shard_tokens, overwrite)
+    finished = False
     progress = tqdm(total=total_tokens, desc=f"Building {name}", unit="tok", unit_scale=True)
     ends_at_boundary = True
+    source_text_bytes = 0
     try:
         # Only one remote stream is kept open at a time. The training DataLoader
         # subsequently shuffles fixed-size token blocks across the artifact.
         for key in weights:
+            if target_by_source[key] == 0:
+                continue
             iterator = iter_materialized_chunks(documents_dir, partition, key, counters[key])
             try:
                 while written_by_source[key] < target_by_source[key]:
@@ -1113,6 +1141,7 @@ def build_artifact(
                     remaining_source = target_by_source[key] - written_by_source[key]
                     take = min(len(tokens), remaining_source)
                     builder.writer.write(tokens[:take])
+                    source_text_bytes += written_source_bytes(tokenizer, text, tokens, take)
                     written_by_source[key] += take
                     progress.update(take)
                     if take < len(tokens):
@@ -1121,59 +1150,65 @@ def build_artifact(
                 close = getattr(iterator, "close", None)
                 if callable(close):
                     close()
+
+        builder.finish(
+            {
+                "dataset": {
+                    "name": "pavullmo_production_mixture",
+                    "split": partition,
+                    "mixture": (
+                        name.removeprefix("train_")
+                        if partition == "train"
+                        else "shared_evaluation"
+                    ),
+                    "weights": dict(weights),
+                    "target_tokens_by_source": target_by_source,
+                    "tokens_by_source": dict(written_by_source),
+                    "sources": {key: document_manifest['sources'][key] for key in weights},
+                },
+                "tokenizer": tokenizer_metadata(tokenizer, tokenizer_path, tokenizer_digest),
+                "document_encoding": ["BOS", "content", "EOS"],
+                "source_text_byte_count": source_text_bytes,
+                "filtering": {
+                    **document_manifest['cleaning'],
+                    "deduplication": document_manifest['deduplication'],
+                    "token_stage_exact_overlap_check": True,
+                },
+                "partitioning": {
+                    **document_manifest['partitioning'],
+                    "whole_source_documents_kept_in_one_partition": True,
+                    "exact_evaluation_text_excluded": bool(test_hashes),
+                },
+                "source_filter_counters": {
+                    key: dict(value) for key, value in counters.items()
+                },
+                "source_unique_chunks": {
+                    "all_sources": len(exact_hashes),
+                },
+                "ends_at_document_boundary": ends_at_boundary,
+                "document_acquisition": document_manifest.get('acquisition'),
+                "artifact_source_order": list(weights),
+                "training_loader_shuffles_token_blocks": partition == "train",
+                "materialized_documents": (
+                    str(documents_dir.resolve()) if documents_dir is not None else None
+                ),
+                "document_manifest_sha256": sha256_file(document_manifest_path),
+                "document_sources": document_manifest['sources'],
+                "document_cleaning": document_manifest['cleaning'],
+                "document_deduplication": document_manifest['deduplication'],
+                "temporary_splits": document_manifest.get('temporary', False),
+            }
+        )
+        finished = True
+    except BaseException:
+        if not finished:
+            builder.abort()
+        raise
     finally:
         progress.close()
         # Do not force collection here. Hugging Face streaming may still have
         # Arrow callbacks in background C++ threads; collecting their wrappers
         # between artifacts can trigger a CPython 3.12 thread-state abort.
-
-    builder.finish(
-        {
-            "dataset": {
-                "name": "pavullmo_production_mixture",
-                "split": partition,
-                "mixture": (
-                    name.removeprefix("train_")
-                    if partition == "train"
-                    else "shared_evaluation"
-                ),
-                "weights": dict(weights),
-                "target_tokens_by_source": target_by_source,
-                "tokens_by_source": dict(written_by_source),
-                "sources": {key: document_manifest['sources'][key] for key in weights},
-            },
-            "tokenizer": tokenizer_metadata(tokenizer, tokenizer_path, tokenizer_digest),
-            "document_encoding": ["BOS", "content", "EOS"],
-            "filtering": {
-                **document_manifest['cleaning'],
-                "deduplication": document_manifest['deduplication'],
-                "token_stage_exact_overlap_check": True,
-            },
-            "partitioning": {
-                **document_manifest['partitioning'],
-                "whole_source_documents_kept_in_one_partition": True,
-                "exact_evaluation_text_excluded": bool(test_hashes),
-            },
-            "source_filter_counters": {
-                key: dict(value) for key, value in counters.items()
-            },
-            "source_unique_chunks": {
-                "all_sources": len(exact_hashes),
-            },
-            "ends_at_document_boundary": ends_at_boundary,
-            "document_acquisition": document_manifest.get('acquisition'),
-            "artifact_source_order": list(weights),
-            "training_loader_shuffles_token_blocks": partition == "train",
-            "materialized_documents": (
-                str(documents_dir.resolve()) if documents_dir is not None else None
-            ),
-            "document_manifest_sha256": sha256_file(document_manifest_path),
-            "document_sources": document_manifest['sources'],
-            "document_cleaning": document_manifest['cleaning'],
-            "document_deduplication": document_manifest['deduplication'],
-            "temporary_splits": document_manifest.get('temporary', False),
-        }
-    )
     print(f"Built {builder.final_dir}: {builder.writer.total_tokens:,} tokens")
     return exact_hashes if partition != "train" else test_hashes
 

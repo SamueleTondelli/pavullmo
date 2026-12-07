@@ -10,14 +10,17 @@ import hashlib
 import io
 import json
 import os
+import posixpath
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
 import uuid
+from collections import deque
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
@@ -144,24 +147,74 @@ def resolve_hf_token() -> str | None:
     return get_token() if callable(get_token) else None
 
 
+def _validate_ssh_value(value: str, label: str) -> str:
+    if any(bad in value for bad in ("\n", "\r", "\x00", '"')):
+        raise ValueError(f"unsafe character in SSH {label}")
+    return value
+
+
+def _escape_ssh_percent(value: str) -> str:
+    return value.replace("%", "%%")
+
+
+def _ensure_private_socket_dir(directory: Path) -> Path:
+    if directory.is_symlink():
+        raise PermissionError(f"refusing symlink SSH control socket directory: {directory}")
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    directory.mkdir(exist_ok=True, mode=0o700)
+    st = os.lstat(directory)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise PermissionError(f"SSH control socket path is not a regular directory: {directory}")
+    if st.st_uid != os.getuid():
+        raise PermissionError(f"SSH control socket directory not owned by current user: {directory}")
+    if (st.st_mode & 0o077) != 0:
+        raise PermissionError(
+            f"SSH control socket directory must not be group/world accessible: {directory}"
+        )
+    return directory
+
+
 def control_socket_path(session: str) -> Path:
     """Return a short Unix domain socket path well below the 108-byte sun_path limit."""
+    _validate_ssh_value(session, "session")
     digest = hashlib.sha256(session.encode("utf-8")).hexdigest()[:16]
-    return Path(tempfile.gettempdir()) / f"pvl-colab-{digest}.sock"
+    sock_dir: Path | None = None
+    xdg_runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if xdg_runtime:
+        _validate_ssh_value(xdg_runtime, "XDG_RUNTIME_DIR")
+        candidate_dir = Path(xdg_runtime) / "pavullmo-ctl"
+        candidate_sock = candidate_dir / f"s-{digest}.sock"
+        if len(os.fsencode(candidate_sock)) < 108:
+            sock_dir = candidate_dir
+    if sock_dir is None:
+        sock_dir = Path("/tmp") / f"pvl-colab-{os.getuid()}"
+    _ensure_private_socket_dir(sock_dir)
+    sock = sock_dir / f"s-{digest}.sock"
+    if len(os.fsencode(sock)) >= 108:
+        raise ValueError(f"SSH control socket path exceeds 108 bytes: {sock}")
+    return sock
 
 
 def build_ssh_config_text(
     session: str, *, colab_auth: str = "", identity: str = "",
 ) -> str:
     """Build a dedicated OpenSSH config for multiplexing traffic over one Colab session."""
-    proxy_argv = [*colab_base_cmd(colab_auth), "ssh", "--proxy-mode", "-s", session]
+    _validate_ssh_value(session, "session")
+    if colab_auth:
+        _validate_ssh_value(colab_auth, "auth")
+    if identity:
+        _validate_ssh_value(identity, "identity")
+    base_cmd = colab_base_cmd(colab_auth)
+    _validate_ssh_value(base_cmd[0], "colab executable")
+
+    proxy_argv = [*base_cmd, "ssh", "--proxy-mode", "-s", session]
     if identity:
         proxy_argv.extend(["--identity", identity])
 
     lines = [
         f"Host {SSH_HOST_ALIAS}",
         "  User root",
-        f"  ProxyCommand {shlex.join(proxy_argv)}",
+        f"  ProxyCommand {_escape_ssh_percent(shlex.join(proxy_argv))}",
     ]
     if identity:
         expanded = Path(identity).expanduser()
@@ -170,14 +223,17 @@ def build_ssh_config_text(
             identity_file = str(private if private.exists() else expanded)
         else:
             identity_file = str(expanded)
-        lines.append(f"  IdentityFile {identity_file}")
+        _validate_ssh_value(identity_file, "IdentityFile")
+        lines.append(f'  IdentityFile "{_escape_ssh_percent(identity_file)}"')
 
+    socket_str = _validate_ssh_value(str(control_socket_path(session)), "ControlPath")
     lines.extend([
         "  StrictHostKeyChecking no",
         "  UserKnownHostsFile /dev/null",
         "  LogLevel ERROR",
+        "  ConnectTimeout 30",
         "  ControlMaster auto",
-        f"  ControlPath {control_socket_path(session)}",
+        f'  ControlPath "{_escape_ssh_percent(socket_str)}"',
         "  ControlPersist 600",
         "  ServerAliveInterval 30",
         "  ServerAliveCountMax 3",
@@ -377,7 +433,11 @@ def sync_tensorboard_events_once(
     local_output_dir.mkdir(parents=True, exist_ok=True)
     cmd = [
         "rsync",
-        "-az",
+        "-rtz",
+        "--no-links",
+        "--no-specials",
+        "--no-devices",
+        "--protect-args",
         "--include",
         "*/",
         "--include",
@@ -390,7 +450,10 @@ def sync_tensorboard_events_once(
         f"{SSH_HOST_ALIAS}:{remote_output_dir.rstrip('/')}/",
         f"{str(local_output_dir).rstrip('/')}/",
     ]
-    result = subprocess.run(cmd, check=False, capture_output=True, text=True)
+    try:
+        result = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError("TensorBoard event rsync timed out after 60s") from error
     if result.returncode == 0:
         return
     if result.returncode in (23, 24):
@@ -437,7 +500,9 @@ def live_tensorboard_sync(
         yield
     finally:
         stopped.set()
-        thread.join()
+        thread.join(timeout=15)
+        if thread.is_alive():
+            logger.warning("Timed out waiting for TensorBoard sync worker to stop")
 
 
 def extract_tar_archive(archive_path: Path, destination: Path) -> None:
@@ -449,15 +514,34 @@ def extract_tar_archive(archive_path: Path, destination: Path) -> None:
 
 def merge_directory_tree(source: Path, destination: Path) -> tuple[int, int]:
     """Merge extracted run directories into the local runs folder without removing older runs."""
+    if destination.is_symlink():
+        raise ValueError(f"refusing symlink merge destination: {destination}")
     destination.mkdir(parents=True, exist_ok=True)
-    top_level_dirs = sum(1 for item in source.iterdir() if item.is_dir())
+    dest_root = destination.resolve()
+    top_level_dirs = sum(
+        1 for item in source.iterdir() if not item.is_symlink() and item.is_dir()
+    )
     files_merged = 0
     for item in source.rglob("*"):
         if item.is_symlink() or not item.is_file():
             continue
         relative = item.relative_to(source)
-        target = destination / relative
-        target.parent.mkdir(parents=True, exist_ok=True)
+        if any(
+            (source / Path(*relative.parts[:i])).is_symlink()
+            for i in range(1, len(relative.parts))
+        ):
+            continue
+        current = destination
+        for part in relative.parent.parts:
+            current = current / part
+            if current.is_symlink():
+                raise ValueError(f"refusing to merge through destination symlink: {current}")
+            current.mkdir(exist_ok=True)
+        target = current / relative.name
+        if target.is_symlink():
+            raise ValueError(f"refusing to overwrite destination symlink: {target}")
+        if not target.parent.resolve().is_relative_to(dest_root):
+            raise ValueError(f"merge target escapes destination root: {target}")
         try:
             os.replace(item, target)
         except OSError as error:
@@ -484,13 +568,16 @@ def remap_model_path(
     model_path: str, *, remote_output_dir: str, local_output_dir: Path,
 ) -> str:
     """Translate checkpoint paths rooted under remote_output_dir to local_output_dir."""
-    remote_root = PurePosixPath(remote_output_dir)
-    remote_path = PurePosixPath(model_path)
+    remote_root = PurePosixPath(posixpath.normpath(remote_output_dir))
+    remote_path = PurePosixPath(posixpath.normpath(model_path))
     try:
         relative = remote_path.relative_to(remote_root)
     except ValueError:
         return model_path
-    return str(local_output_dir.resolve() / relative)
+    local_root = local_output_dir.resolve()
+    candidate = (local_root / relative).resolve()
+    candidate.relative_to(local_root)
+    return str(candidate)
 
 
 def merge_runs_csv(
@@ -511,6 +598,9 @@ def merge_runs_csv(
     incoming_rows = list(reader)
     if not incoming_rows:
         return 0
+    for row in incoming_rows:
+        if None in row or any(row.get(field) is None for field in RUNS_CSV_FIELDS):
+            raise ValueError("malformed row in remote run registry")
 
     existing = local_runs_csv.exists() and local_runs_csv.stat().st_size > 0
     seen_rows: set[tuple[str, str]] = set()
@@ -520,6 +610,8 @@ def merge_runs_csv(
             if local_reader.fieldnames != RUNS_CSV_FIELDS:
                 raise ValueError(f"run registry columns differ: {local_runs_csv}")
             for item in local_reader:
+                if None in item or any(item.get(field) is None for field in RUNS_CSV_FIELDS):
+                    raise ValueError(f"malformed row in local run registry: {local_runs_csv}")
                 seen_rows.add((item["model_path"], item["config"]))
 
     new_rows: list[dict[str, str]] = []
@@ -638,25 +730,31 @@ def _generate_session_name() -> str:
 
 
 def _run_managed_command(command: Sequence[str], *, env: dict[str, str]) -> int:
-    process = subprocess.Popen(list(command), env=env)
+    process = subprocess.Popen(list(command), env=env, start_new_session=True)
+    pending_signals: deque[int] = deque()
     signal_count = 0
     previous_handlers: dict[int, Any] = {}
 
     def on_signal(signum: int, _frame: Any) -> None:
+        pending_signals.append(signum)
+
+    def handle_pending_signals() -> None:
         nonlocal signal_count
-        signal_count += 1
-        if signal_count == 1:
-            logger.warning(
-                "Received signal {}; waiting for sweep command to finish graceful stop "
-                "(send signal again to force terminate)",
-                signum,
-            )
-            if signum == signal.SIGTERM and process.poll() is None:
-                process.send_signal(signal.SIGTERM)
-        else:
-            logger.warning("Received second signal; terminating sweep command")
-            if process.poll() is None:
-                process.terminate()
+        while pending_signals:
+            signum = pending_signals.popleft()
+            signal_count += 1
+            if signal_count == 1:
+                logger.warning(
+                    "Received signal {}; waiting for sweep command to finish graceful stop "
+                    "(send signal again to force terminate)",
+                    signum,
+                )
+                if process.poll() is None:
+                    process.send_signal(signum)
+            else:
+                logger.warning("Received second signal; terminating sweep command")
+                if process.poll() is None:
+                    process.terminate()
 
     install_handlers = True
     try:
@@ -666,7 +764,14 @@ def _run_managed_command(command: Sequence[str], *, env: dict[str, str]) -> int:
         install_handlers = False
 
     try:
-        return process.wait()
+        while True:
+            handle_pending_signals()
+            try:
+                returncode = process.wait(timeout=0.2)
+            except subprocess.TimeoutExpired:
+                continue
+            handle_pending_signals()
+            return returncode
     finally:
         if install_handlers:
             for signum, handler in previous_handlers.items():
@@ -735,7 +840,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     if command and command[0] == "--":
         command = command[1:]
 
-    if args.reuse and not args.session:
+    session_arg = args.session.strip() if args.session is not None else None
+    if args.session is not None and not session_arg:
+        parser.error("--session cannot be empty or whitespace")
+    if args.reuse and not session_arg:
         parser.error("--reuse requires --session")
 
     keep = args.reuse if args.keep is None else args.keep
@@ -758,7 +866,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     except ValueError as error:
         parser.error(str(error))
 
-    session = args.session.strip() if args.session else _generate_session_name()
+    session = session_arg if session_arg else _generate_session_name()
     tb_interval = 0.0 if args.no_tensorboard_sync else args.tensorboard_sync_seconds
     if tb_interval < 0:
         parser.error("--tensorboard-sync-seconds must be non-negative")
@@ -823,21 +931,23 @@ def main(argv: Sequence[str] | None = None) -> None:
                         session,
                     )
         finally:
-            if setup_done and args.download:
-                try:
-                    download_and_merge_outputs(
-                        ssh_config_path,
-                        remote_output_dir=args.remote_output_dir,
-                        remote_runs_csv=args.remote_runs_csv,
-                        local_output_dir=args.local_output_dir,
-                        local_runs_csv=args.local_runs_csv,
-                    )
-                except Exception as error:
-                    download_error = error
-                    logger.exception("Failed to download Colab outputs from '{}'", session)
-            close_ssh_master(ssh_config_path)
-            if session_active and not keep:
-                stop_session(session, colab_auth=colab_auth)
+            try:
+                if setup_done and args.download:
+                    try:
+                        download_and_merge_outputs(
+                            ssh_config_path,
+                            remote_output_dir=args.remote_output_dir,
+                            remote_runs_csv=args.remote_runs_csv,
+                            local_output_dir=args.local_output_dir,
+                            local_runs_csv=args.local_runs_csv,
+                        )
+                    except Exception as error:
+                        download_error = error
+                        logger.exception("Failed to download Colab outputs from '{}'", session)
+            finally:
+                close_ssh_master(ssh_config_path)
+                if session_active and not keep:
+                    stop_session(session, colab_auth=colab_auth)
 
     if returncode != 0:
         raise SystemExit(returncode)

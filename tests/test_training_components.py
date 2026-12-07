@@ -16,18 +16,20 @@ import torch
 from loguru import logger
 from pydantic import ValidationError
 
-from config import AdamWConfig, ModelConfig, OptimizerConfig, PretrainingConfig, ScheduleConfig
+from config import AdamWConfig, ModelConfig, MuonConfig, OptimizerConfig, PretrainingConfig, ScheduleConfig
 from src.model.model import (
-    CanonAttentionLayer, CanonFFNLayer, CanonLayer, CausalSelfAttention,
-    DecoderTransformer, RoPE, SwiGLUFFN, TransformerBlock,
+    BlockAttnResGate, CanonAttentionLayer, CanonFFNLayer, CanonLayer, CausalSelfAttention,
+    DecoderTransformer, MHCSublayer, RoPE, SwiGLUFFN, TransformerBlock, sinkhorn_knopp,
 )
 from components.data import TokenBlockDataset, TrainDataLoader, ValidationDataLoader
 from components.diagnostics import (
+    compute_activation_and_sink_diagnostics,
     compute_consecutive_cosines,
     compute_directional_eos_metrics,
     compute_hessian_sharpness,
     compute_momentum_diagnostics,
     compute_update_diagnostics,
+    norm_subgroup_name,
     optimizer_name_by_parameter,
 )
 from components.distributed import DistributedContext
@@ -547,6 +549,185 @@ class DiagnosticsTests(unittest.TestCase):
             self.assertTrue(torch.equal(param, orig_weights[name]), f"weight modified for {name}")
         self.assertEqual(random.getstate(), py_rng)
         self.assertTrue(torch.equal(torch.get_rng_state(), torch_rng))
+
+    def test_residual_variants_block_attnres_and_mhc_init_grad_and_grouping(self):
+        std_cfg = ModelConfig(
+            vocab_size=32, n_blocks=4, embed_dim=16, attn_heads=4, ffn_dim=32, seq_len=8,
+            qk_norm=True, split_qkv_projections=True,
+        )
+        std_model = DecoderTransformer(std_cfg)
+        self.assertEqual(std_model.residual_kind, "standard")
+        self.assertFalse(hasattr(std_model, "attnres_attn_gates"))
+        self.assertFalse(hasattr(std_model, "mhc_attn_layers"))
+
+        # Block AttnRes: zero query preserved after gpt_scaled reset, clean forward/backward, grouping
+        attnres_cfg = ModelConfig(
+            vocab_size=32, n_blocks=4, embed_dim=16, attn_heads=4, ffn_dim=32, seq_len=8,
+            qk_norm=True, split_qkv_projections=True,
+            initialization="gpt_scaled", residual_kind="block_attnres", attnres_blocks=2,
+        )
+        attnres_model = DecoderTransformer(attnres_cfg)
+        for gate in attnres_model.attnres_attn_gates:
+            self.assertTrue(torch.all(gate.query == 0.0))
+        self.assertTrue(torch.all(attnres_model.attnres_final_gate.query == 0.0))
+        x = torch.randint(0, 32, (2, 8))
+        y = torch.randint(0, 32, (2, 8))
+        out = attnres_model(x)
+        self.assertEqual(out.shape, (2, 8, 32))
+        torch.nn.functional.cross_entropy(out.flatten(0, 1), y.flatten()).backward()
+        self.assertIsNotNone(attnres_model.attnres_final_gate.query.grad)
+        opt_ar = Optimizer(
+            OptimizerConfig(kind="muon_adamw", lr=0.01, adamw=AdamWConfig(fused=False), schedule=ScheduleConfig(warmup_steps=0)),
+            attnres_model,
+            total_steps=4,
+        )
+        ar_muon_names = {
+            n for p, n in ((p, n) for n, p in attnres_model.named_parameters())
+            if optimizer_name_by_parameter(opt_ar.optimizers)[id(p)] == "muon"
+        }
+        self.assertFalse(any("attnres_" in n for n in ar_muon_names))
+
+        # mHC: Sinkhorn doubly stochastic row/col sums, identity b_res init, no residual params in Muon
+        logits = torch.randn(2, 4, 4, 4)
+        ds = sinkhorn_knopp(logits, iters=20)
+        torch.testing.assert_close(ds.sum(dim=-1), torch.ones(2, 4, 4), rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(ds.sum(dim=-2), torch.ones(2, 4, 4), rtol=1e-5, atol=1e-5)
+        mhc_cfg = ModelConfig(
+            vocab_size=32, n_blocks=3, embed_dim=16, attn_heads=4, ffn_dim=32, seq_len=8,
+            qk_norm=True, split_qkv_projections=True,
+            initialization="gpt_scaled", residual_kind="mhc", mhc_streams=4, mhc_sinkhorn_iters=15,
+        )
+        mhc_model = DecoderTransformer(mhc_cfg)
+        sub = mhc_model.mhc_attn_layers[0]
+        torch.testing.assert_close(sub.b_res, 4.0 * torch.eye(4))
+        self.assertAlmostEqual(float(torch.sigmoid(sub.b_pre)[0].item()), 0.25, places=6)
+        torch.testing.assert_close(2.0 * torch.sigmoid(sub.b_post), torch.ones(4))
+        out_mhc = mhc_model(x)
+        self.assertEqual(out_mhc.shape, (2, 8, 32))
+        torch.nn.functional.cross_entropy(out_mhc.flatten(0, 1), y.flatten()).backward()
+        self.assertIsNotNone(sub.phi_res.weight.grad)
+        opt_mhc = Optimizer(
+            OptimizerConfig(kind="muon_adamw", lr=0.01, adamw=AdamWConfig(fused=False), schedule=ScheduleConfig(warmup_steps=0)),
+            mhc_model,
+            total_steps=4,
+        )
+        opt_map = optimizer_name_by_parameter(opt_mhc.optimizers)
+        for n, p in mhc_model.named_parameters():
+            if "mhc_" in n:
+                self.assertNotEqual(opt_map[id(p)], "muon")
+
+    def test_hyperball_muon_preserves_frobenius_norm_and_spectral_mup_scaling(self):
+        torch.manual_seed(17)
+        model = DecoderTransformer(ModelConfig(
+            vocab_size=32, n_blocks=2, embed_dim=16, attn_heads=4, ffn_dim=32, seq_len=8,
+            qk_norm=True, split_qkv_projections=True,
+        ))
+        cfg = OptimizerConfig(
+            kind="muon_adamw",
+            lr=0.02,
+            adamw=AdamWConfig(fused=False, weight_decay=0.0),
+            muon=MuonConfig(hyperball=True, weight_decay=0.05, adjust_lr_fn="match_rms_adamw"),
+            schedule=ScheduleConfig(kind="wsd", warmup_steps=0, min_lr=0.0),
+        )
+        wrapper = Optimizer(cfg, model, total_steps=6)
+        muon_opt = wrapper.optimizers["muon"]
+        muon_params = [p for g in muon_opt.param_groups for p in g["params"]]
+        radii0 = [float(p.detach().float().norm().item()) for p in muon_params]
+
+        x = torch.randint(0, 32, (2, 8))
+        y = torch.randint(0, 32, (2, 8))
+        for _step in range(5):
+            model.zero_grad(set_to_none=True)
+            torch.nn.functional.cross_entropy(model(x).flatten(0, 1), y.flatten()).backward()
+            wrapper.step_optimizer()
+            for p, r0 in zip(muon_params, radii0):
+                self.assertAlmostEqual(float(p.detach().float().norm().item()), r0, places=5)
+            wrapper.step_schedule()
+
+        # Final LR=0 step must be an exact no-op on Muon weights
+        before_zero = [p.detach().clone() for p in muon_params]
+        model.zero_grad(set_to_none=True)
+        torch.nn.functional.cross_entropy(model(x).flatten(0, 1), y.flatten()).backward()
+        wrapper.step_optimizer()
+        for p, prev in zip(muon_params, before_zero):
+            torch.testing.assert_close(p, prev)
+
+        # state_dict round-trip preserves hyperball radius
+        saved_state = copy.deepcopy(muon_opt.state_dict())
+        reloaded = Optimizer(cfg, model, total_steps=6)
+        reloaded.optimizers["muon"].load_state_dict(saved_state)
+        for p, r0 in zip(muon_params, radii0):
+            self.assertAlmostEqual(
+                float(reloaded.optimizers["muon"].state[p]["hyperball_radius"]), r0, places=5,
+            )
+
+        # spectral_mup helper matches sqrt(rows / cols)
+        from components.optimizer import _adjust_lr
+        self.assertAlmostEqual(_adjust_lr(0.1, "spectral_mup", (64, 16)), 0.2, places=7)
+        self.assertAlmostEqual(_adjust_lr(0.1, "spectral_mup", (16, 64)), 0.05, places=7)
+
+    def test_norm_subgroups_invariance_and_activation_sink_diagnostics(self):
+        self.assertEqual(norm_subgroup_name("layers.0.attn.q_norm.weight"), "qk_norm")
+        self.assertEqual(norm_subgroup_name("layers.0.attn.k_norm.weight"), "qk_norm")
+        self.assertEqual(norm_subgroup_name("layers.0.attn_norm.weight"), "block_norm")
+        self.assertEqual(norm_subgroup_name("layers.0.ffn_norm.weight"), "block_norm")
+        self.assertEqual(norm_subgroup_name("norm.weight"), "final_norm")
+        self.assertIsNone(norm_subgroup_name("embeddings.weight"))
+
+        for kind in ("standard", "block_attnres", "mhc"):
+            with self.subTest(residual_kind=kind):
+                torch.manual_seed(21)
+                cfg = ModelConfig(
+                    vocab_size=32, n_blocks=3, embed_dim=16, attn_heads=4, ffn_dim=32, seq_len=8,
+                    qk_norm=True, split_qkv_projections=True,
+                    residual_kind=kind, attnres_blocks=2, mhc_streams=2, mhc_sinkhorn_iters=6,
+                )
+                model = DecoderTransformer(cfg)
+                wrapper = Optimizer(
+                    OptimizerConfig(kind="muon_adamw", lr=0.01, adamw=AdamWConfig(fused=False), schedule=ScheduleConfig(warmup_steps=0)),
+                    model, total_steps=4,
+                )
+                opt_by_param = optimizer_name_by_parameter(wrapper.optimizers)
+                x = torch.randint(0, 32, (2, 8))
+                x[:, 0] = 1
+                x[0, 4] = 1
+                y = torch.randint(0, 32, (2, 8))
+                model.zero_grad(set_to_none=True)
+                before = {n: p.detach().clone() for n, p in model.named_parameters() if p.requires_grad}
+                torch.nn.functional.cross_entropy(model(x).flatten(0, 1), y.flatten()).backward()
+                wrapper.step_optimizer()
+                named = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
+                deltas = {n: p.detach() - before[n] for n, p in named}
+                upd = compute_update_diagnostics(
+                    named, before_params=before, deltas=deltas, optimizer_by_param=opt_by_param,
+                )
+                self.assertIn("invariances/qk_norm/grad_x_weight_norm", upd)
+                self.assertIn("invariances/block_norm/grad_x_weight_norm", upd)
+                self.assertIn("invariances/final_norm/grad_x_weight_norm", upd)
+                self.assertIn("parameter_groups/qk_norm/update_norm", upd)
+
+                # Probe weight and RNG invariance across two steps
+                orig_weights = {n: p.detach().clone() for n, p in model.named_parameters()}
+                py_rng = random.getstate()
+                torch_rng = torch.get_rng_state().clone()
+                m1, h1 = compute_activation_and_sink_diagnostics(model, (x, y), bos_id=1)
+                self.assertEqual(len(h1), 4)
+                self.assertIn("activation/residual_growth_ratio", m1)
+                self.assertIn("activation/logits_centered_rms", m1)
+                self.assertIn("attention/max_logit_global", m1)
+                self.assertIn("attention/sink_pos0_mean", m1)
+                self.assertIn("attention/bos_midseq_mass", m1)
+                for n, p in model.named_parameters():
+                    self.assertTrue(torch.equal(p, orig_weights[n]))
+                self.assertEqual(random.getstate(), py_rng)
+                self.assertTrue(torch.equal(torch.get_rng_state(), torch_rng))
+
+                m2, _ = compute_activation_and_sink_diagnostics(
+                    model, (x, y), prev_hidden=h1, init_hidden=h1, bos_id=1,
+                )
+                self.assertAlmostEqual(m2["coord_check/step_delta_h_ratio_mean"], 0.0, places=6)
+                self.assertAlmostEqual(m2["coord_check/cum_delta_h_ratio_mean"], 0.0, places=6)
+                self.assertEqual(len(model._forward_hooks), 0)
 
 
 class DataLoaderTests(unittest.TestCase):

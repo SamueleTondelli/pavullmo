@@ -121,9 +121,33 @@ class TokenBlockDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         self._mapped_shards: dict[int, torch.Tensor] = {}
 
         total_tokens = 0
+        artifact_root = artifact_dir.resolve()
+        if artifact_dir.is_symlink():
+            raise ValueError(f"refusing symlink artifact directory: {artifact_dir}")
+        if metadata_path.is_symlink():
+            raise ValueError(f"refusing symlink artifact metadata: {metadata_path}")
         for shard in self.metadata.get("shards", []):
-            path = artifact_dir / shard["file"]
-            token_count = int(shard["tokens"])
+            filename = shard.get("file")
+            if (
+                not isinstance(filename, str)
+                or not filename
+                or filename in {".", ".."}
+                or Path(filename).name != filename
+                or "/" in filename
+                or "\\" in filename
+            ):
+                raise ValueError(f"invalid dataset shard filename: {filename!r}")
+            path = artifact_dir / filename
+            if path.is_symlink():
+                raise ValueError(f"refusing symlink dataset shard: {path}")
+            if path.resolve().parent != artifact_root:
+                raise ValueError(f"dataset shard escapes artifact directory: {path}")
+            raw_tokens = shard.get("tokens")
+            if isinstance(raw_tokens, bool) or not isinstance(raw_tokens, int):
+                raise ValueError(f"invalid shard token count for {path}: {raw_tokens!r}")
+            token_count = raw_tokens
+            if token_count <= 0:
+                raise ValueError(f"dataset shard {path} must contain at least one token, got {token_count}")
             expected_bytes = token_count * torch.uint16.itemsize
             if not path.is_file():
                 raise FileNotFoundError(f"dataset shard not found: {path}")

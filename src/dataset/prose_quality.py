@@ -134,3 +134,7 @@ def main(argv=None):
     parser.add_argument('--total-documents',type=int)
     args=parser.parse_args(argv)
     audit_prose(args.language_report,args.output_dir,args.total_documents)
+
+
+if __name__ == "__main__":
+    main()

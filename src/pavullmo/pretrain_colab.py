@@ -8,6 +8,7 @@ import shlex
 import signal
 import subprocess
 import uuid
+from collections import deque
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -137,23 +138,32 @@ def run_remote_pretrain(
         )
 
         logger.info("Running pretraining on Colab session '{}'", session)
-        process = subprocess.Popen(ssh_command(ssh_config, remote_cmd))
+        process = subprocess.Popen(
+            ssh_command(ssh_config, remote_cmd),
+            start_new_session=True,
+        )
+        pending_signals: deque[int] = deque()
         signal_count = 0
         previous_handlers: dict[int, Any] = {}
 
         def on_signal(signum: int, _frame: Any) -> None:
+            pending_signals.append(signum)
+
+        def handle_pending_signals() -> None:
             nonlocal signal_count
-            signal_count += 1
-            if signal_count == 1:
-                logger.warning(
-                    "Received signal {}; forwarding SIGINT to remote training PID for clean checkpoint save",
-                    signum,
-                )
-                _interrupt_remote_training(ssh_config, pid_file)
-            else:
-                logger.warning("Received second interrupt; terminating local SSH client")
-                if process.poll() is None:
-                    process.terminate()
+            while pending_signals:
+                signum = pending_signals.popleft()
+                signal_count += 1
+                if signal_count == 1:
+                    logger.warning(
+                        "Received signal {}; forwarding SIGINT to remote training PID for clean checkpoint save",
+                        signum,
+                    )
+                    _interrupt_remote_training(ssh_config, pid_file)
+                else:
+                    logger.warning("Received second interrupt; terminating local SSH client")
+                    if process.poll() is None:
+                        process.terminate()
 
         install_handlers = True
         try:
@@ -163,7 +173,14 @@ def run_remote_pretrain(
             install_handlers = False
 
         try:
-            return process.wait()
+            while True:
+                handle_pending_signals()
+                try:
+                    returncode = process.wait(timeout=0.2)
+                except subprocess.TimeoutExpired:
+                    continue
+                handle_pending_signals()
+                return returncode
         finally:
             if install_handlers:
                 for signum, handler in previous_handlers.items():

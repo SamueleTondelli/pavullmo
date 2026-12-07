@@ -29,10 +29,11 @@ import fnmatch
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import socket
+import stat
 import sys
 import tempfile
 import threading
@@ -93,8 +94,58 @@ def _is_relative_to(path: Path, parent: Path) -> bool:
         return False
 
 
+def _ensure_private_dir(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        raise PermissionError(f"Refusing symlink cache directory: {path}")
+    path.mkdir(exist_ok=True, mode=0o700)
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise PermissionError(f"Cache path is not a regular directory: {path}")
+    if st.st_uid != os.getuid():
+        raise PermissionError(f"Cache directory is not owned by current user: {path}")
+    if (st.st_mode & 0o077) != 0:
+        raise PermissionError(
+            f"Refusing group/world accessible cache directory {path} ({oct(st.st_mode & 0o777)})"
+        )
+    return path
+
+
+def _validate_rel_path(rel_path: str, root: Path | None = None) -> Path:
+    if (
+        not isinstance(rel_path, str)
+        or not rel_path
+        or "\x00" in rel_path
+        or "\\" in rel_path
+        or rel_path.startswith("/")
+        or ":" in rel_path.split("/", 1)[0]
+    ):
+        raise ValueError(f"Unsafe relative path: {rel_path!r}")
+    raw_segments = rel_path.split("/")
+    if any(part in ("", ".", "..") for part in raw_segments):
+        raise ValueError(f"Unsafe relative path segments: {rel_path!r}")
+    parts = PurePosixPath(rel_path).parts
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"Unsafe relative path segments: {rel_path!r}")
+    if root is None:
+        return Path(*parts)
+    resolved_root = root.resolve()
+    current = root
+    for part in parts[:-1]:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError(f"Refusing symlink directory in path: {current}")
+    target = current / parts[-1]
+    if target.is_symlink():
+        raise ValueError(f"Refusing symlink target in path: {target}")
+    if not _is_relative_to(target.resolve(), resolved_root):
+        raise ValueError(f"Relative path escapes root {root}: {rel_path!r}")
+    return target
+
+
 def configure_hf_cache(cache_dir: Path | None) -> Path:
     """Redirect Hugging Face caches off $HOME before importing huggingface_hub."""
+    used_shared_temp_default = False
     if cache_dir is not None:
         resolved = cache_dir.expanduser().resolve()
     else:
@@ -102,21 +153,30 @@ def configure_hf_cache(cache_dir: Path | None) -> Path:
         home_dir = Path.home().resolve()
         if existing_home:
             candidate = Path(existing_home).expanduser().resolve()
-            resolved = (
-                candidate
-                if not _is_relative_to(candidate, home_dir)
-                else Path(os.environ.get("TMPDIR") or "/tmp")
-                / f"hf-cache-{os.environ.get('USER') or 'user'}"
-            )
+            if not _is_relative_to(candidate, home_dir):
+                resolved = candidate
+            else:
+                resolved = (
+                    Path(os.environ.get("TMPDIR") or "/tmp")
+                    / f"hf-cache-{os.getuid()}"
+                )
+                used_shared_temp_default = True
         else:
             resolved = (
                 Path(os.environ.get("TMPDIR") or "/tmp")
-                / f"hf-cache-{os.environ.get('USER') or 'user'}"
+                / f"hf-cache-{os.getuid()}"
             )
+            used_shared_temp_default = True
 
-    (resolved / "xet").mkdir(parents=True, exist_ok=True)
-    (resolved / "hub").mkdir(parents=True, exist_ok=True)
-    (resolved / "assets").mkdir(parents=True, exist_ok=True)
+    if used_shared_temp_default:
+        _ensure_private_dir(resolved)
+        (resolved / "xet").mkdir(exist_ok=True, mode=0o700)
+        (resolved / "hub").mkdir(exist_ok=True, mode=0o700)
+        (resolved / "assets").mkdir(exist_ok=True, mode=0o700)
+    else:
+        (resolved / "xet").mkdir(parents=True, exist_ok=True)
+        (resolved / "hub").mkdir(parents=True, exist_ok=True)
+        (resolved / "assets").mkdir(parents=True, exist_ok=True)
 
     os.environ["HF_HOME"] = str(resolved)
     os.environ["HF_XET_CACHE"] = str(resolved / "xet")
@@ -230,6 +290,7 @@ def acquire_directory_lock(output_dir: Path) -> Iterator[None]:
     pidlock_path = output_dir / PIDLOCK_FILENAME
 
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+    flock_acquired = False
     used_pidlock = False
     try:
         try:
@@ -250,7 +311,6 @@ def acquire_directory_lock(output_dir: Path) -> Iterator[None]:
 
             os.close(fd)
             fd = -1
-            used_pidlock = True
             try:
                 pid_fd = os.open(
                     str(pidlock_path),
@@ -268,6 +328,7 @@ def acquire_directory_lock(output_dir: Path) -> Iterator[None]:
                     f"Lockfile {pidlock_path} already exists{detail}; "
                     "verify no job is running before removing it"
                 ) from lock_exc
+            used_pidlock = True
             try:
                 meta = {
                     "host": socket.gethostname(),
@@ -279,6 +340,7 @@ def acquire_directory_lock(output_dir: Path) -> Iterator[None]:
             finally:
                 os.close(pid_fd)
         else:
+            flock_acquired = True
             try:
                 os.ftruncate(fd, 0)
                 os.lseek(fd, 0, os.SEEK_SET)
@@ -297,10 +359,11 @@ def acquire_directory_lock(output_dir: Path) -> Iterator[None]:
         if used_pidlock:
             pidlock_path.unlink(missing_ok=True)
         elif fd >= 0:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
+            if flock_acquired:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
             os.close(fd)
 
 
@@ -374,6 +437,8 @@ def verify_local_file(
     check_parquet: bool = True,
 ) -> tuple[int, str]:
     """Verify size, SHA-256 digest, and Parquet/JSON readability for a local file."""
+    if path.is_symlink():
+        raise ValueError(f"Refusing symlink file {rel_path}: {path}")
     if not path.is_file():
         raise FileNotFoundError(f"Expected file missing: {path}")
 
@@ -406,10 +471,13 @@ def verify_local_file(
 def _extract_tree_entries(tree_items: Any) -> list[tuple[str, int, str | None]]:
     entries: list[tuple[str, int, str | None]] = []
     for item in tree_items:
-        rel_path = getattr(item, "rfilename", None) or getattr(item, "path", None)
+        rel_path = getattr(item, "rfilename", None)
+        if rel_path is None:
+            rel_path = getattr(item, "path", None)
         size = getattr(item, "size", None)
-        if not rel_path or not isinstance(size, int):
+        if rel_path is None or not isinstance(size, int):
             continue
+        _validate_rel_path(rel_path)
         lfs = getattr(item, "lfs", None)
         lfs_sha256 = getattr(lfs, "sha256", None) if lfs is not None else None
         entries.append((rel_path, size, lfs_sha256))
@@ -797,11 +865,14 @@ def run_verify_only(
     )
 
     chunk_manifests: dict[int, dict[str, Any]] = {}
+    chunk_manifest_rels: dict[int, str] = {}
     for manifest_path in sorted((output_dir / "runs").glob("chunk-*/manifest.json")):
         rel = manifest_path.relative_to(output_dir).as_posix()
         if match := CHUNK_MANIFEST_RE.match(rel):
             parsed = json.loads(manifest_path.read_text(encoding="utf-8"))
-            chunk_manifests[int(parsed.get("chunk") or match.group(1))] = parsed
+            chunk_id = int(parsed.get("chunk") or match.group(1))
+            chunk_manifests[chunk_id] = parsed
+            chunk_manifest_rels[chunk_id] = rel
 
     manifest_shards: dict[str, tuple[int | None, str | None, int]] = {}
     for chunk_num, manifest in sorted(chunk_manifests.items()):
@@ -845,13 +916,20 @@ def run_verify_only(
         errors.append(f"No downloaded data files or {STATE_FILENAME} found in {output_dir}")
 
     files_to_check: list[str] = []
+    seen_check: set[str] = set()
+
+    def add_check(rel: str) -> None:
+        if rel not in seen_check:
+            seen_check.add(rel)
+            files_to_check.append(rel)
+
     if top_manifest_path.is_file():
-        files_to_check.append("manifest.json")
+        add_check("manifest.json")
     for c_num in sorted(chunk_manifests):
         if selected_chunks is None or c_num in selected_chunks:
-            rel = f"runs/chunk-{c_num:02d}/manifest.json"
+            rel = chunk_manifest_rels[c_num]
             if (output_dir / rel).is_file():
-                files_to_check.append(rel)
+                add_check(rel)
 
     for rel in local_data_files:
         fname = Path(rel).name
@@ -859,18 +937,24 @@ def run_verify_only(
             chunk_num = manifest_shards.get(fname, (None, None, None))[2]
             if chunk_num not in selected_chunks:
                 continue
-        files_to_check.append(rel)
+        add_check(rel)
 
-    # Also include any non-data tracked files from .download_state.json when no chunk filter narrows it.
-    if selected_chunks is None:
-        for rel in sorted(state_files):
-            if rel not in files_to_check and not rel.startswith("data/"):
-                files_to_check.append(rel)
+    # Also include every tracked file from .download_state.json (including deleted shards)
+    # so removed files are detected by --verify-only rather than silently ignored.
+    for rel in sorted(state_files):
+        if selected_chunks is not None:
+            if rel.startswith("data/"):
+                chunk_num = manifest_shards.get(Path(rel).name, (None, None, None))[2]
+                if chunk_num not in selected_chunks:
+                    continue
+            else:
+                continue
+        add_check(rel)
 
     verified_files = 0
     verified_bytes = 0
     for rel in files_to_check:
-        path = output_dir / rel
+        path = _validate_rel_path(rel, output_dir)
         state_entry = state_files.get(rel) if isinstance(state_files.get(rel), dict) else None
         m_size, m_sha, _ = manifest_shards.get(Path(rel).name, (None, None, None))
         s_size = int(state_entry["size"]) if state_entry and state_entry.get("size") is not None else None
@@ -983,14 +1067,11 @@ def download_dataset(args: argparse.Namespace) -> int:
         state_files: dict[str, Any] = state.setdefault("files", {})
 
         state_lock = threading.Lock()
-        reserved_bytes = _compute_existing_output_bytes(output_dir)
-        budget_stop_reason: str | None = None
-
         to_download: list[RepoFilePlan] = []
         skipped_count = 0
 
         for entry in all_targets:
-            dest = output_dir / entry.rel_path
+            dest = _validate_rel_path(entry.rel_path, output_dir)
             already_recorded = _is_entry_already_verified(output_dir, entry, state_files)
             if already_recorded and not args.verify_existing:
                 skipped_count += 1
@@ -1035,66 +1116,89 @@ def download_dataset(args: argparse.Namespace) -> int:
                 _cleanup_local_hf_cache(output_dir)
             return 0
 
+        reserved_bytes = _compute_existing_output_bytes(output_dir)
+        in_flight_bytes = 0
+        budget_stop_reason: str | None = None
+        abort_requested = False
+
         total_pending = len(to_download)
         completed_count = 0
 
         def process_one(entry: RepoFilePlan) -> tuple[str, int, float]:
-            nonlocal reserved_bytes, budget_stop_reason
-            dest = output_dir / entry.rel_path
-            with state_lock:
-                if budget_stop_reason is not None:
-                    raise _BudgetExceeded(budget_stop_reason)
-                on_disk = dest.stat().st_size if dest.is_file() else 0
-                needed = max(0, entry.size - on_disk)
-                free_bytes = _disk_free_bytes(output_dir)
-                if free_bytes < needed + min_free_bytes:
-                    budget_stop_reason = (
-                        f"Stopping before {entry.rel_path}: filesystem free space "
-                        f"{free_bytes / GB:.2f} GB < needed {needed / GB:.2f} GB + "
-                        f"--min-free-gb {args.min_free_gb:.2f} GB"
-                    )
-                    raise _BudgetExceeded(budget_stop_reason)
-                if max_total_bytes is not None and reserved_bytes + needed > max_total_bytes:
-                    budget_stop_reason = (
-                        f"Stopping before {entry.rel_path}: projected total "
-                        f"{(reserved_bytes + needed) / GB:.2f} GB > --max-total-gb "
-                        f"{args.max_total_gb:.2f} GB"
-                    )
-                    raise _BudgetExceeded(budget_stop_reason)
-                reserved_bytes += needed
-
-            t0 = time.perf_counter()
-            downloaded_path = _hf_download_with_retries(
-                repo_id=plan.repo_id,
-                rel_path=entry.rel_path,
-                revision=plan.pinned_sha,
-                local_dir=output_dir,
-                token=token,
-                max_retries=args.max_retries,
-            )
+            nonlocal reserved_bytes, in_flight_bytes, budget_stop_reason
+            dest = _validate_rel_path(entry.rel_path, output_dir)
+            needed = 0
+            acquired_reservation = False
             try:
-                actual_size, actual_sha = verify_local_file(
-                    downloaded_path,
-                    entry.rel_path,
-                    expected_size=entry.size,
-                    expected_sha256=entry.expected_sha256,
-                    check_parquet=not args.skip_parquet_check,
-                )
-            except Exception:
-                downloaded_path.unlink(missing_ok=True)
-                dest.unlink(missing_ok=True)
-                raise
+                with state_lock:
+                    if abort_requested:
+                        raise RuntimeError("download aborted due to earlier failure")
+                    if budget_stop_reason is not None:
+                        raise _BudgetExceeded(budget_stop_reason)
+                    on_disk = dest.stat().st_size if dest.is_file() else 0
+                    needed = max(0, entry.size - on_disk)
+                    free_bytes = _disk_free_bytes(output_dir)
+                    available_free = free_bytes - in_flight_bytes
+                    if available_free < needed + min_free_bytes:
+                        budget_stop_reason = (
+                            f"Stopping before {entry.rel_path}: filesystem free space "
+                            f"{available_free / GB:.2f} GB < needed {needed / GB:.2f} GB + "
+                            f"--min-free-gb {args.min_free_gb:.2f} GB"
+                        )
+                        raise _BudgetExceeded(budget_stop_reason)
+                    if max_total_bytes is not None and reserved_bytes + needed > max_total_bytes:
+                        budget_stop_reason = (
+                            f"Stopping before {entry.rel_path}: projected total "
+                            f"{(reserved_bytes + needed) / GB:.2f} GB > --max-total-gb "
+                            f"{args.max_total_gb:.2f} GB"
+                        )
+                        raise _BudgetExceeded(budget_stop_reason)
+                    reserved_bytes += needed
+                    in_flight_bytes += needed
+                    acquired_reservation = True
 
-            elapsed = time.perf_counter() - t0
-            with state_lock:
-                state_files[entry.rel_path] = {
-                    "size": actual_size,
-                    "sha256": actual_sha,
-                    "revision": plan.pinned_sha,
-                    "verified_at": _utc_now(),
-                }
-                atomic_write_json(output_dir / STATE_FILENAME, state)
-            return entry.rel_path, actual_size, elapsed
+                t0 = time.perf_counter()
+                try:
+                    downloaded_path = _hf_download_with_retries(
+                        repo_id=plan.repo_id,
+                        rel_path=entry.rel_path,
+                        revision=plan.pinned_sha,
+                        local_dir=output_dir,
+                        token=token,
+                        max_retries=args.max_retries,
+                    )
+                    try:
+                        actual_size, actual_sha = verify_local_file(
+                            downloaded_path,
+                            entry.rel_path,
+                            expected_size=entry.size,
+                            expected_sha256=entry.expected_sha256,
+                            check_parquet=not args.skip_parquet_check,
+                        )
+                    except Exception:
+                        downloaded_path.unlink(missing_ok=True)
+                        raise
+                except BaseException:
+                    dest.unlink(missing_ok=True)
+                    if acquired_reservation:
+                        with state_lock:
+                            reserved_bytes = max(0, reserved_bytes - needed)
+                    raise
+
+                elapsed = time.perf_counter() - t0
+                with state_lock:
+                    state_files[entry.rel_path] = {
+                        "size": actual_size,
+                        "sha256": actual_sha,
+                        "revision": plan.pinned_sha,
+                        "verified_at": _utc_now(),
+                    }
+                    atomic_write_json(output_dir / STATE_FILENAME, state)
+                return entry.rel_path, actual_size, elapsed
+            finally:
+                if acquired_reservation:
+                    with state_lock:
+                        in_flight_bytes = max(0, in_flight_bytes - needed)
 
         # Download metadata files first so chunk manifests are always on disk locally.
         metadata_pending = [e for e in to_download if e.is_metadata]
@@ -1106,26 +1210,33 @@ def download_dataset(args: argparse.Namespace) -> int:
             max_workers = 1 if batch is metadata_pending else min(args.workers, len(batch))
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
                 futures = [pool.submit(process_one, entry) for entry in batch]
-                for future in as_completed(futures):
-                    try:
-                        rel_path, actual_size, elapsed = future.result()
-                    except _BudgetExceeded as exc:
-                        print(f"[budget] {exc}", flush=True)
-                        for pending in futures:
-                            pending.cancel()
-                        for pending in futures:
-                            if not pending.cancelled():
-                                try:
-                                    pending.result()
-                                except _BudgetExceeded:
-                                    pass
-                        return EXIT_BUDGET_REACHED
-                    completed_count += 1
-                    print(
-                        f"[{completed_count:03d}/{total_pending:03d}] {rel_path} "
-                        f"({actual_size / 1e6:.1f} MB in {elapsed:.1f}s)",
-                        flush=True,
-                    )
+                try:
+                    for future in as_completed(futures):
+                        try:
+                            rel_path, actual_size, elapsed = future.result()
+                        except _BudgetExceeded as exc:
+                            print(f"[budget] {exc}", flush=True)
+                            for pending in futures:
+                                pending.cancel()
+                            for pending in futures:
+                                if not pending.cancelled():
+                                    try:
+                                        pending.result()
+                                    except _BudgetExceeded:
+                                        pass
+                            return EXIT_BUDGET_REACHED
+                        completed_count += 1
+                        print(
+                            f"[{completed_count:03d}/{total_pending:03d}] {rel_path} "
+                            f"({actual_size / 1e6:.1f} MB in {elapsed:.1f}s)",
+                            flush=True,
+                        )
+                except BaseException:
+                    with state_lock:
+                        abort_requested = True
+                    for pending in futures:
+                        pending.cancel()
+                    raise
 
         if not args.keep_hf_local_cache:
             _cleanup_local_hf_cache(output_dir)

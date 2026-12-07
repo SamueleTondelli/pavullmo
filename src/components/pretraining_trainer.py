@@ -29,12 +29,14 @@ from .checkpoint import CheckpointManager, optimizer_parameter_names
 from .data import TokenBlockDataset, TrainDataLoader, ValidationDataLoader
 from .diagnostics import (
     all_reduce_tensors_avg,
+    compute_activation_and_sink_diagnostics,
     compute_consecutive_cosines,
     compute_directional_eos_metrics,
     compute_hessian_sharpness,
     compute_momentum_diagnostics,
     compute_update_diagnostics,
     gradient_group_name,
+    norm_subgroup_name,
     optimizer_name_by_parameter,
 )
 from .generic_trainer import GenericTrainer
@@ -80,11 +82,24 @@ def _matches_training_signature(saved: Any, config: PretrainingConfig) -> bool:
                     **optimizer["adamw"],
                     "decay_embeddings": False,
                 }
+            if isinstance(optimizer.get("muon"), dict) and "hyperball" not in optimizer["muon"]:
+                updated_optimizer["muon"] = {
+                    **optimizer["muon"],
+                    "hyperball": False,
+                }
             saved = {**saved, "optimizer": updated_optimizer}
-    # Refactor checkpoints from the MHA-only branch predate this field.
+    # Refactor checkpoints from the MHA-only branch or pre-residual variants lack newer model defaults.
     if isinstance(saved, dict) and isinstance(saved.get("model"), dict):
-        if "num_kv_heads" not in saved["model"]:
-            saved = {**saved, "model": {**saved["model"], "num_kv_heads": 0}}
+        model_patch = dict(saved["model"])
+        for key, default in (
+            ("num_kv_heads", 0),
+            ("residual_kind", "standard"),
+            ("attnres_blocks", 6),
+            ("mhc_streams", 4),
+            ("mhc_sinkhorn_iters", 20),
+        ):
+            model_patch.setdefault(key, default)
+        saved = {**saved, "model": model_patch}
     return saved == _training_signature(config)
 
 
@@ -183,6 +198,9 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
         self._prev_step_cache: dict[str, Any] | None = None
         self._hessian_probe_batch: tuple[torch.Tensor, torch.Tensor] | None = None
         self._hessian_vecs: dict[str, list[torch.Tensor]] = {}
+        self._activation_probe_batch: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._coord_init_hidden: list[torch.Tensor] | None = None
+        self._coord_prev_hidden: list[torch.Tensor] | None = None
 
         for name, value in self.config.to_dict().items():
             if name not in TrainerConfig.model_fields:
@@ -255,6 +273,10 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
             groups[group] = groups.get(group, 0) + squared
             if group in {"attention_query", "attention_key", "attention_value"}:
                 groups["attention_qkv"] = groups.get("attention_qkv", 0) + squared
+            if group == "norms":
+                subgroup = norm_subgroup_name(name)
+                if subgroup is not None:
+                    groups[subgroup] = groups.get(subgroup, 0) + squared
         values = {f"gradient_groups/{name}": value.sqrt().item() for name, value in groups.items()}
         parameters = list(self.model.parameters())
         norm = torch.stack([parameter.detach().norm() for parameter in parameters]).norm().item()
@@ -282,23 +304,33 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
     def _is_scheduled_diag_step(self, step: int, interval: int) -> bool:
         return bool(interval > 0 and (step == 1 or step == self.total_steps or step % interval == 0))
 
+    def _sample_probe_batch(
+        self, batch_size: int, *, rank_offset: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        dataset = self.train_loader.dataset
+        n_blocks = len(dataset)
+        xs: list[torch.Tensor] = []
+        ys: list[torch.Tensor] = []
+        for index in range(batch_size):
+            x, y = dataset[(rank_offset + index) % n_blocks]
+            xs.append(x)
+            ys.append(y)
+        return torch.stack(xs).to(self.device), torch.stack(ys).to(self.device)
+
     def _get_hessian_probe_batch(self) -> tuple[torch.Tensor, torch.Tensor]:
         if self._hessian_probe_batch is None:
-            dataset = self.train_loader.dataset
             batch_size = self.config.logging.hessian_probe_batch_size
-            rank = self.distributed.rank
-            n_blocks = len(dataset)
-            xs: list[torch.Tensor] = []
-            ys: list[torch.Tensor] = []
-            for index in range(batch_size):
-                x, y = dataset[(rank * batch_size + index) % n_blocks]
-                xs.append(x)
-                ys.append(y)
-            self._hessian_probe_batch = (
-                torch.stack(xs).to(self.device),
-                torch.stack(ys).to(self.device),
+            self._hessian_probe_batch = self._sample_probe_batch(
+                batch_size, rank_offset=self.distributed.rank * batch_size,
             )
         return self._hessian_probe_batch
+
+    def _get_activation_probe_batch(self) -> tuple[torch.Tensor, torch.Tensor]:
+        if self._activation_probe_batch is None:
+            self._activation_probe_batch = self._sample_probe_batch(
+                self.config.logging.activation_probe_batch_size, rank_offset=0,
+            )
+        return self._activation_probe_batch
 
     def _evaluate_eager_batch_objective_and_grads(
         self,
@@ -386,6 +418,14 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
             run_diag = self._is_scheduled_diag_step(next_step, logging_cfg.diagnostics_interval)
             run_eos = self._is_scheduled_diag_step(next_step, logging_cfg.eos_probe_interval)
             run_hessian = self._is_scheduled_diag_step(next_step, logging_cfg.hessian_probe_interval)
+            run_act = bool(
+                logging_cfg.activation_probe_interval > 0
+                and (
+                    next_step in (1, 2, 10)
+                    or next_step == self.total_steps
+                    or next_step % logging_cfg.activation_probe_interval == 0
+                )
+            )
             need_next_prev = (
                 next_step < self.total_steps
                 and self._is_scheduled_diag_step(next_step + 1, logging_cfg.diagnostics_interval)
@@ -610,6 +650,19 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
                     )
                     if self.distributed.is_main:
                         metrics.update(hessian_metrics)
+
+            if self.distributed.is_main and run_act:
+                with nvtx_range("activation_probe", enabled=self._nvtx):
+                    act_metrics, act_hidden = compute_activation_and_sink_diagnostics(
+                        self.model,
+                        self._get_activation_probe_batch(),
+                        prev_hidden=self._coord_prev_hidden,
+                        init_hidden=self._coord_init_hidden,
+                    )
+                    metrics.update(act_metrics)
+                    if self._coord_init_hidden is None and act_hidden:
+                        self._coord_init_hidden = act_hidden
+                    self._coord_prev_hidden = act_hidden
 
             with nvtx_range("schedule_step", enabled=self._nvtx):
                 self.optimizer.step_schedule()
@@ -1031,6 +1084,8 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
         self._epoch_loader_rng = rng.get("epoch_iterator")
         self._prev_step_cache = None
         self._hessian_vecs.clear()
+        self._coord_prev_hidden = None
+        self._coord_init_hidden = None
         self._at_update_boundary = True
         self._stop_requested = False
         self.train_loader.set_epoch(self.epoch, self.next_batch)

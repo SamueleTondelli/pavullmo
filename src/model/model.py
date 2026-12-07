@@ -1,3 +1,6 @@
+import math
+from collections.abc import Callable
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -187,7 +190,10 @@ class CausalSelfAttention(nn.Module):
 
         self.cb = CanonAttentionLayer(config) if config.canon_layers else None
 
-    def forward(self, x):
+    def project_qkv(
+        self, x: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute normalized, Canon-B mixed (when enabled), and RoPE-rotated Q, K, V."""
         if self.split_qkv_projections:
             qkv_weight = torch.cat(
                 [self.q_proj.weight, self.k_proj.weight, self.v_proj.weight], dim=0
@@ -250,6 +256,11 @@ class CausalSelfAttention(nn.Module):
         ).transpose(1, 2)
         query = self.rope(query)
         key = self.rope(key)
+        return query, key, value
+
+    def forward(self, x):
+        batch_size = x.size(0)
+        query, key, value = self.project_qkv(x)
 
         if self.training:
             dropout = self.dropout
@@ -306,22 +317,110 @@ class TransformerBlock(nn.Module):
             self.ca = CanonLayer(config)
             self.cc = CanonLayer(config)
 
-    def forward(self, x):
-        pre_attn = x
+    def attn_residual(self, x: torch.Tensor) -> torch.Tensor:
         x = self.attn_norm(x)
         if self.canon_layers:
             x = self.ca(x)
         x = self.attn(x)
-        x = self.attn_dropout(x)
-        x = pre_attn + x
+        return self.attn_dropout(x)
 
-        pre_ffn = x
+    def ffn_residual(self, x: torch.Tensor) -> torch.Tensor:
         x = self.ffn_norm(x)
         if self.canon_layers:
             x = self.cc(x)
         x = self.ffn(x)
-        x = self.ffn_dropout(x)
-        return pre_ffn + x
+        return self.ffn_dropout(x)
+
+    def forward(self, x):
+        x = x + self.attn_residual(x)
+        return x + self.ffn_residual(x)
+
+
+class BlockAttnResGate(nn.Module):
+    """Depth-wise softmax gate over completed block summaries and current partial sum."""
+
+    def __init__(self, embed_dim: int):
+        super().__init__()
+        self.key_norm = nn.RMSNorm(embed_dim)
+        self.query = nn.Parameter(torch.zeros(embed_dim))
+        self.reset_parameters()
+
+    @torch.no_grad()
+    def reset_parameters(self) -> None:
+        self.key_norm.reset_parameters()
+        nn.init.zeros_(self.query)
+
+    def forward(self, sources: list[torch.Tensor]) -> torch.Tensor:
+        if len(sources) == 1:
+            return sources[0]
+        values = torch.stack(sources, dim=0)
+        keys = self.key_norm(values)
+        logits = torch.einsum("d,nbtd->nbt", self.query.float(), keys.float())
+        alpha = F.softmax(logits, dim=0).to(dtype=values.dtype)
+        return torch.einsum("nbt,nbtd->btd", alpha, values)
+
+
+def sinkhorn_knopp(logits: torch.Tensor, iters: int) -> torch.Tensor:
+    """Project mixing logits onto the Birkhoff polytope via Sinkhorn-Knopp normalization."""
+    log_alpha = logits.float()
+    mat = torch.exp(log_alpha - log_alpha.amax(dim=(-2, -1), keepdim=True))
+    for _ in range(iters):
+        mat = mat / mat.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+        mat = mat / mat.sum(dim=-2, keepdim=True).clamp_min(1e-12)
+    return mat
+
+
+class MHCSublayer(nn.Module):
+    """Manifold-Constrained Hyper-Connection residual mixer (arXiv:2512.24880)."""
+
+    def __init__(self, embed_dim: int, streams: int, sinkhorn_iters: int):
+        super().__init__()
+        self.embed_dim = embed_dim
+        self.streams = streams
+        self.sinkhorn_iters = sinkhorn_iters
+        flat_dim = streams * embed_dim
+        self.norm = nn.RMSNorm(flat_dim)
+        self.phi_pre = nn.Linear(flat_dim, streams, bias=False)
+        self.phi_post = nn.Linear(flat_dim, streams, bias=False)
+        self.phi_res = nn.Linear(flat_dim, streams * streams, bias=False)
+        self.alpha_pre = nn.Parameter(torch.full((), 0.01))
+        self.alpha_post = nn.Parameter(torch.full((), 0.01))
+        self.alpha_res = nn.Parameter(torch.full((), 0.01))
+        self.b_pre = nn.Parameter(torch.empty(streams))
+        self.b_post = nn.Parameter(torch.empty(streams))
+        self.b_res = nn.Parameter(torch.empty(streams, streams))
+        self.reset_parameters()
+
+    @torch.no_grad()
+    def reset_parameters(self) -> None:
+        self.norm.reset_parameters()
+        for proj in (self.phi_pre, self.phi_post, self.phi_res):
+            nn.init.normal_(proj.weight, mean=0.0, std=0.01)
+        self.alpha_pre.fill_(0.01)
+        self.alpha_post.fill_(0.01)
+        self.alpha_res.fill_(0.01)
+        init_pre = math.log(1.0 / max(self.streams - 1, 1)) if self.streams > 1 else 0.0
+        self.b_pre.fill_(init_pre)
+        self.b_post.zero_()
+        self.b_res.copy_(4.0 * torch.eye(self.streams, device=self.b_res.device, dtype=self.b_res.dtype))
+
+    def forward(
+        self,
+        x_streams: torch.Tensor,
+        sublayer_fn: Callable[[torch.Tensor], torch.Tensor],
+    ) -> torch.Tensor:
+        batch_size, seq_len, n_streams, embed_dim = x_streams.shape
+        flat = self.norm(x_streams.reshape(batch_size, seq_len, n_streams * embed_dim))
+        h_pre = torch.sigmoid(self.alpha_pre * self.phi_pre(flat) + self.b_pre)
+        h_post = 2.0 * torch.sigmoid(self.alpha_post * self.phi_post(flat) + self.b_post)
+        h_res_logits = (self.alpha_res * self.phi_res(flat)).view(
+            batch_size, seq_len, n_streams, n_streams,
+        ) + self.b_res
+        h_res = sinkhorn_knopp(h_res_logits, self.sinkhorn_iters).to(dtype=x_streams.dtype)
+        h_in = torch.einsum("bsn,bsnd->bsd", h_pre.to(dtype=x_streams.dtype), x_streams)
+        delta = sublayer_fn(h_in)
+        x_res = torch.einsum("bsij,bsjd->bsid", h_res, x_streams)
+        return x_res + torch.einsum("bsn,bsd->bsnd", h_post.to(dtype=delta.dtype), delta)
 
 
 class DecoderTransformer(nn.Module):
@@ -334,10 +433,28 @@ class DecoderTransformer(nn.Module):
         self.initialization = config.initialization
         self.initialization_std = config.initialization_std
         self.n_blocks = config.n_blocks
+        self.residual_kind = config.residual_kind
         self.embeddings = nn.Embedding(config.vocab_size, config.embed_dim)
         self.layers = nn.ModuleList(
             TransformerBlock(config) for _ in range(config.n_blocks)
         )
+        if config.residual_kind == "block_attnres":
+            self.attnres_attn_gates = nn.ModuleList(
+                BlockAttnResGate(config.embed_dim) for _ in range(config.n_blocks)
+            )
+            self.attnres_ffn_gates = nn.ModuleList(
+                BlockAttnResGate(config.embed_dim) for _ in range(config.n_blocks)
+            )
+            self.attnres_final_gate = BlockAttnResGate(config.embed_dim)
+        elif config.residual_kind == "mhc":
+            self.mhc_attn_layers = nn.ModuleList(
+                MHCSublayer(config.embed_dim, config.mhc_streams, config.mhc_sinkhorn_iters)
+                for _ in range(config.n_blocks)
+            )
+            self.mhc_ffn_layers = nn.ModuleList(
+                MHCSublayer(config.embed_dim, config.mhc_streams, config.mhc_sinkhorn_iters)
+                for _ in range(config.n_blocks)
+            )
         self.norm = nn.RMSNorm(config.embed_dim)
 
         if config.initialization != "pytorch_default":
@@ -374,9 +491,50 @@ class DecoderTransformer(nn.Module):
                 nn.init.normal_(layer.attn.c_proj.weight, mean=0.0, std=residual_std)
                 nn.init.normal_(layer.ffn.w2.weight, mean=0.0, std=residual_std)
 
+        # Preserve specialized zero/identity/manifold initialization for residual mixers.
+        for module in self.modules():
+            if isinstance(module, (BlockAttnResGate, MHCSublayer)):
+                module.reset_parameters()
+
     def forward(self, x):
         x = self.embeddings(x)
-        for layer in self.layers:
-            x = layer(x)
+        if self.residual_kind == "standard":
+            for layer in self.layers:
+                x = layer(x)
+        elif self.residual_kind == "block_attnres":
+            num_blocks = min(self.config.attnres_blocks, self.n_blocks)
+            block_end = {
+                math.ceil((b + 1) * self.n_blocks / num_blocks) - 1
+                for b in range(num_blocks)
+            }
+            blocks: list[torch.Tensor] = [x]
+            partial: torch.Tensor | None = None
+            for layer_idx, layer in enumerate(self.layers):
+                sources = blocks if partial is None else [*blocks, partial]
+                h_attn = self.attnres_attn_gates[layer_idx](sources)
+                delta_attn = layer.attn_residual(h_attn)
+                partial = delta_attn if partial is None else partial + delta_attn
+
+                h_ffn = self.attnres_ffn_gates[layer_idx]([*blocks, partial])
+                delta_ffn = layer.ffn_residual(h_ffn)
+                partial = partial + delta_ffn
+
+                if layer_idx in block_end:
+                    blocks.append(partial)
+                    partial = None
+            final_sources = blocks if partial is None else [*blocks, partial]
+            x = self.attnres_final_gate(final_sources)
+        elif self.residual_kind == "mhc":
+            streams = (
+                x.unsqueeze(-2)
+                .expand(-1, -1, self.config.mhc_streams, -1)
+                .contiguous()
+            )
+            for layer_idx, layer in enumerate(self.layers):
+                streams = self.mhc_attn_layers[layer_idx](streams, layer.attn_residual)
+                streams = self.mhc_ffn_layers[layer_idx](streams, layer.ffn_residual)
+            x = streams.mean(dim=-2)
+        else:
+            raise ValueError(f"unsupported residual_kind: {self.residual_kind!r}")
         x = self.norm(x)
         return F.linear(x, self.embeddings.weight, bias=None)

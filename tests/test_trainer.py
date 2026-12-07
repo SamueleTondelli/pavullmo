@@ -21,7 +21,9 @@ import torch
 from config import PretrainingConfig
 from config.serialization import dump_toml
 from components.checkpoint import CheckpointManager
-from components.pretraining_trainer import PretrainingTrainer
+from components.pretraining_trainer import PretrainingTrainer, _matches_training_signature
+from evaluation import inspect_attention_sinks
+from pavullmo import coord_check
 
 
 class TrainerTests(unittest.TestCase):
@@ -888,6 +890,114 @@ class TrainerCudaTests(unittest.TestCase):
                     self.update(restored)
                     self.assert_state_equal(expected, restored.state_dict())
                     self.assertTrue(all(p.dtype == torch.float32 for p in restored.model.parameters()))
+
+
+class TelemetryAndToolsTests(unittest.TestCase):
+    def test_legacy_training_signature_compatibility_and_activation_probe_logging(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            train_dir = root / "datasets" / "train"
+            val_dir = root / "datasets" / "validation"
+            for folder, token_count in ((train_dir, 129), (val_dir, 65)):
+                folder.mkdir(parents=True)
+                tokens = [(idx % 28) + 2 for idx in range(token_count)]
+                for idx in range(0, len(tokens), 4):
+                    tokens[idx] = 1
+                (folder / "tokens-0000.bin").write_bytes(struct.pack(f"<{len(tokens)}H", *tokens))
+                (folder / "metadata.json").write_text(json.dumps({
+                    "storage": {"dtype": "uint16", "endianness": "little", "layout": "flat_token_stream"},
+                    "token_count": token_count,
+                    "tokenizer": {"vocab_size": 32, "sha256": "tok-sha"},
+                    "shards": [{"file": "tokens-0000.bin", "tokens": token_count, "sha256": "s-sha"}],
+                }))
+            cfg = PretrainingConfig.from_dict({
+                "name": "act-probe",
+                "model": {
+                    "vocab_size": 32, "n_blocks": 2, "embed_dim": 16, "attn_heads": 4,
+                    "ffn_dim": 32, "seq_len": 8, "qk_norm": True, "split_qkv_projections": True,
+                },
+                "optimizer": {"kind": "muon_adamw", "lr": 0.01, "adamw": {"fused": False, "weight_decay": 0.0}, "schedule": {"warmup_steps": 1}},
+                "training": {"batch_size": 2, "max_steps": 3, "seed": 11},
+                "evaluation": {"interval_steps": 3, "steps": 2},
+                "runtime": {
+                    "dataset_dir": str(root / "datasets"), "output_dir": str(root / "runs"),
+                    "runs_csv": str(root / "runs.csv"), "num_workers": 0, "pin_memory": False, "compile_model": False,
+                },
+                "logging": {
+                    "diagnostics_interval": 1, "eos_probe_interval": 0,
+                    "hessian_probe_interval": 0, "activation_probe_interval": 1,
+                    "activation_probe_batch_size": 2,
+                },
+                "train_dataset": {"path": "train"},
+                "validation_dataset": {"path": "validation"},
+            })
+
+            # Legacy checkpoint signature missing new fields must still match default config.
+            legacy_sig = PretrainingConfig.from_dict(cfg.to_dict())
+            legacy_sig_dict = {
+                name: getattr(legacy_sig, name).to_dict()
+                for name in ("model", "optimizer", "training", "evaluation")
+            }
+            for k in ("residual_kind", "attnres_blocks", "mhc_streams", "mhc_sinkhorn_iters"):
+                legacy_sig_dict["model"].pop(k, None)
+            legacy_sig_dict["optimizer"]["muon"].pop("hyperball", None)
+            self.assertTrue(_matches_training_signature(legacy_sig_dict, cfg))
+
+            with patch("components.generic_trainer._select_device", return_value=torch.device("cpu")):
+                with PretrainingTrainer(cfg) as trainer:
+                    trainer.train()
+
+            from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+            ea = EventAccumulator(str(root / "runs/act-probe/tensorboard"), size_guidance={"scalars": 0}).Reload()
+            tags = set(ea.Tags().get("scalars", []))
+            for expected_tag in (
+                "gradient_groups/qk_norm",
+                "gradient_groups/block_norm",
+                "gradient_groups/final_norm",
+                "invariances/attention_qkv/grad_x_weight_norm",
+                "activation/residual_growth_ratio",
+                "coord_check/step_delta_h_ratio_mean",
+                "coord_check/cum_delta_h_ratio_mean",
+                "attention/max_logit_global",
+                "attention/sink_pos0_mean",
+            ):
+                self.assertIn(expected_tag, tags)
+
+            # Offline attention-sink inspection CLI smoke test on the saved checkpoint
+            sink_json = root / "sinks.json"
+            inspect_attention_sinks.main([
+                "--model", str(root / "runs/act-probe"),
+                "--dataset", str(val_dir),
+                "--batches", "2",
+                "--batch-size", "2",
+                "--device", "cpu",
+                "--json-out", str(sink_json),
+            ])
+            report = json.loads(sink_json.read_text(encoding="utf-8"))
+            self.assertEqual(report["n_blocks"], 2)
+            self.assertIn("max_grad_sink_ratio", report["global"])
+            self.assertIn("sink_bos_start_mean", report["global"])
+
+            # Multi-width coordinate-check CLI smoke test
+            cc_csv = root / "coord.csv"
+            cc_json = root / "coord.json"
+            coord_check.main([
+                "--widths", "16,32",
+                "--n-blocks", "2",
+                "--head-dim", "4",
+                "--ffn-mult", "2.0",
+                "--steps", "3",
+                "--batch-size", "2",
+                "--seq-len", "8",
+                "--modes", "match_rms_adamw,spectral_mup,muon_hyperball,adamw",
+                "--device", "cpu",
+                "--out-csv", str(cc_csv),
+                "--out-json", str(cc_json),
+            ])
+            with cc_csv.open(encoding="utf-8") as handle:
+                cc_rows = list(csv.DictReader(handle))
+            self.assertEqual(len(cc_rows), 8)
+            self.assertEqual(len(json.loads(cc_json.read_text(encoding="utf-8"))), 8)
 
 
 if __name__ == "__main__":

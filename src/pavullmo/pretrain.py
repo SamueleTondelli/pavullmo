@@ -65,6 +65,24 @@ def _override_items(text: str) -> list[str]:
     return [item.strip() for item in items if item.strip()]
 
 
+def _has_unquoted_char(text: str, targets: str) -> bool:
+    quote = ""
+    escaped = False
+    for character in text:
+        if quote:
+            if escaped:
+                escaped = False
+            elif character == "\\" and quote == '"':
+                escaped = True
+            elif character == quote:
+                quote = ""
+        elif character in "\"'":
+            quote = character
+        elif character in targets:
+            return True
+    return False
+
+
 def parse_overrides(groups: Sequence[str]) -> dict[str, Any]:
     """Parse CLI values once, returning the typed mapping expected by configs.
 
@@ -74,14 +92,24 @@ def parse_overrides(groups: Sequence[str]) -> dict[str, Any]:
     overrides = {}
     for group in groups:
         for item in _override_items(group):
+            if "\n" in item or "\r" in item:
+                raise ValueError("newlines are not allowed in --override")
             path, separator, raw = item.partition("=")
             path, raw = path.strip(), raw.strip()
             if not separator or not path or not raw:
                 raise ValueError(f"expected field=value in --override, got {item!r}")
+            if _has_unquoted_char(raw, "#"):
+                raise ValueError(
+                    f"unquoted '#' is not allowed in --override value {raw!r}; quote the string instead"
+                )
             try:
-                value = tomllib.loads(f"value = {raw}")["value"]
+                parsed = tomllib.loads(f"value = {raw}")
             except tomllib.TOMLDecodeError:
                 value = raw
+            else:
+                if set(parsed.keys()) != {"value"}:
+                    raise ValueError(f"invalid --override value {raw!r}")
+                value = parsed["value"]
             overrides[path] = value
     return overrides
 

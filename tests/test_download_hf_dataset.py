@@ -427,6 +427,12 @@ class DownloadHfDatasetTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "already exists"):
                     with dl.acquire_directory_lock(lock_dir):
                         pass
+                # Contention must NOT delete the live holder's PID lockfile.
+                self.assertTrue((lock_dir / dl.PIDLOCK_FILENAME).is_file())
+                with self.assertRaisesRegex(RuntimeError, "already exists"):
+                    with dl.acquire_directory_lock(lock_dir):
+                        pass
+                self.assertTrue((lock_dir / dl.PIDLOCK_FILENAME).is_file())
             self.assertFalse((lock_dir / dl.PIDLOCK_FILENAME).exists())
 
     def test_parse_chunks_spec_and_cache_redirection(self) -> None:
@@ -446,6 +452,162 @@ class DownloadHfDatasetTests(unittest.TestCase):
             chosen = dl.configure_hf_cache(None)
             self.assertFalse(dl._is_relative_to(chosen, fake_home))
             self.assertEqual(Path(os.environ["HF_XET_CACHE"]), chosen / "xet")
+
+    def test_verify_only_detects_deleted_tracked_shard_and_unpadded_chunk_manifest(self) -> None:
+        repo = _FakeHubRepo()
+        # Rename chunk-01 manifest to unpadded chunk-1/manifest.json to test dynamic discovery.
+        c1_bytes = repo.files.pop("runs/chunk-01/manifest.json")
+        repo.files["runs/chunk-1/manifest.json"] = c1_bytes
+        out_dir = self.root / "verify_deleted"
+
+        with patch("huggingface_hub.HfApi", repo.make_api()), patch(
+            "huggingface_hub.hf_hub_download", repo.make_download()
+        ):
+            rc = dl.main([
+                "--repo-id", "TorteLLM/fw2-hq-filtered",
+                "--output-dir", str(out_dir),
+                "--cache-dir", str(self.cache_dir),
+                "--workers", "1",
+                "--min-free-gb", "0",
+            ])
+        self.assertEqual(rc, 0)
+
+        # Delete a tracked shard on disk: --verify-only must fail even when another shard exists.
+        (out_dir / "data/000_00000.parquet").unlink()
+        rc_missing = dl.main([
+            "--output-dir", str(out_dir),
+            "--cache-dir", str(self.cache_dir),
+            "--verify-only",
+            "--require-finalized",
+        ])
+        self.assertEqual(rc_missing, 1)
+
+    def test_corrupt_existing_shard_is_not_double_counted_in_max_total_gb(self) -> None:
+        repo = _FakeHubRepo()
+        out_dir = self.root / "corrupt_rescan"
+        out_dir.mkdir(parents=True)
+        shard_rel = "data/000_00000.parquet"
+        # Same size as expected, but corrupted bytes so pre-scan unlinks it before reservation.
+        (out_dir / "data").mkdir(parents=True)
+        (out_dir / shard_rel).write_bytes(b"X" * len(repo.files[shard_rel]))
+
+        exact_total = sum(len(b) for b in repo.files.values())
+        # Cap above (exact_total + small state JSON) but strictly below (exact_total + corrupt shard size).
+        cap_bytes = exact_total + len(repo.files[shard_rel]) // 2
+        cap_gb = cap_bytes / dl.GB
+
+        with patch("huggingface_hub.HfApi", repo.make_api()), patch(
+            "huggingface_hub.hf_hub_download", repo.make_download()
+        ):
+            rc = dl.main([
+                "--repo-id", "TorteLLM/fw2-hq-filtered",
+                "--output-dir", str(out_dir),
+                "--cache-dir", str(self.cache_dir),
+                "--workers", "1",
+                "--min-free-gb", "0",
+                "--max-total-gb", f"{cap_gb:.9f}",
+            ])
+        self.assertEqual(rc, 0)
+
+    def test_in_flight_bytes_enforces_min_free_gb_across_concurrent_workers(self) -> None:
+        import threading
+
+        blob = _parquet_bytes(["testo valido uno", "testo valido due"])
+        repo = _FakeHubRepo(
+            shard_blobs={
+                "data/000_00000.parquet": blob,
+                "data/000_00001.parquet": blob,
+                "data/000_00002.parquet": blob,
+            }
+        )
+        out_dir = self.root / "inflight_budget"
+        base_download = repo.make_download()
+        entered = threading.Event()
+        release = threading.Event()
+        data_downloads = 0
+        lock = threading.Lock()
+
+        def gated_download(**kwargs):
+            nonlocal data_downloads
+            if kwargs["filename"].startswith("data/"):
+                with lock:
+                    data_downloads += 1
+                    first = data_downloads == 1
+                if first:
+                    entered.set()
+                    release.wait(timeout=2)
+            return base_download(**kwargs)
+
+        def fake_free(_path):
+            # Enough for ~1.5 shards, never enough for 2 simultaneous in-flight shards.
+            return int(len(blob) * 1.5)
+
+        def async_release():
+            if entered.wait(timeout=2):
+                # Allow worker 2 time to hit state_lock while worker 1 is still in-flight.
+                import time
+                time.sleep(0.05)
+                release.set()
+
+        t = threading.Thread(target=async_release, daemon=True)
+        t.start()
+        with patch("huggingface_hub.HfApi", repo.make_api()), patch(
+            "huggingface_hub.hf_hub_download", gated_download
+        ), patch.object(dl, "_disk_free_bytes", side_effect=fake_free):
+            rc = dl.main([
+                "--repo-id", "TorteLLM/fw2-hq-filtered",
+                "--output-dir", str(out_dir),
+                "--cache-dir", str(self.cache_dir),
+                "--workers", "2",
+                "--min-free-gb", "0",
+            ])
+        t.join(timeout=2)
+        self.assertEqual(rc, dl.EXIT_BUDGET_REACHED)
+        self.assertEqual(data_downloads, 1)
+
+    def test_non_budget_worker_error_cancels_remaining_queued_shards(self) -> None:
+        import threading
+
+        blob = _parquet_bytes(["uno", "due"])
+        repo = _FakeHubRepo(
+            shard_blobs={
+                f"data/000_{i:05d}.parquet": blob for i in range(6)
+            }
+        )
+        out_dir = self.root / "cancel_on_err"
+        base_download = repo.make_download()
+        started: list[str] = []
+        started_lock = threading.Lock()
+        first_failed = threading.Event()
+
+        def failing_download(**kwargs):
+            fname = kwargs["filename"]
+            if fname.startswith("data/"):
+                with started_lock:
+                    started.append(fname)
+                    idx = len(started)
+                if idx == 1:
+                    first_failed.set()
+                    raise ValueError("simulated hash failure")
+                first_failed.wait(timeout=2)
+                import time
+                time.sleep(0.05)
+            return base_download(**kwargs)
+
+        with patch("huggingface_hub.HfApi", repo.make_api()), patch(
+            "huggingface_hub.hf_hub_download", failing_download
+        ):
+            with self.assertRaisesRegex(ValueError, "simulated hash failure"):
+                dl.main([
+                    "--repo-id", "TorteLLM/fw2-hq-filtered",
+                    "--output-dir", str(out_dir),
+                    "--cache-dir", str(self.cache_dir),
+                    "--workers", "2",
+                    "--min-free-gb", "0",
+                    "--max-retries", "1",
+                ])
+        # Queued shards beyond the initial 2 in-flight slots must not have all run.
+        self.assertLess(len(started), 6)
 
 
 if __name__ == "__main__":

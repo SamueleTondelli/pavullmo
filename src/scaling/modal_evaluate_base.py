@@ -1,20 +1,22 @@
 """Run ``evaluate_base.py`` on Modal and mirror its result locally.
 
-The validation datasets are read from the dataset Volume and checkpoints are
-read from the training output Volume. The evaluator appends its result to the
-remote ``scaling_loss.csv``; after a successful run, the same row is appended
-to a local CSV (``artifacts/results/scaling_loss.csv`` by default).
+The validation datasets are read from the dataset Volume and run directories or
+legacy checkpoints are read from the training output Volume. The evaluator
+appends its result to the remote ``scaling_loss.csv``; after a successful run,
+the same row is appended to a local CSV (``artifacts/results/scaling_loss.csv``
+by default).
 
-Launch from the project root with a checkpoint already stored below
-``/outputs/models`` on the output Volume:
+Launch from the project root with a run directory stored below
+``/outputs/runs`` (or a legacy ``.pt`` checkpoint below ``/outputs/models``):
 
-    uv run --extra cloud modal run src/pavullmo/modal_evaluate_base.py \
-        --model my_experiment.pt
+    uv run --extra cloud modal run src/scaling/modal_evaluate_base.py \
+        --model my_experiment
 
-``--model`` may also be written as ``models/my_experiment.pt`` or as an
-absolute ``/outputs/models/my_experiment.pt`` path. Use ``--csv`` to choose a
-different local result CSV. Evaluation settings accepted by
-``evaluate_base.py`` can be overridden with environment variables.
+``--model`` may also be written as ``runs/my_experiment``, ``models/my_experiment.pt``,
+or an absolute path below ``/outputs``. Use ``--checkpoint``, ``--dataset``,
+``--tokenizer``, ``--train-tokens``, and ``--csv`` to customize evaluation.
+Evaluation settings accepted by ``evaluate_base.py`` can be overridden with
+environment variables.
 """
 
 from __future__ import annotations
@@ -30,6 +32,7 @@ REMOTE_SOURCE_ROOT = "/workspace/src"
 DATASET_MOUNT_PATH = "/datasets"
 OUTPUT_MOUNT_PATH = "/outputs"
 REMOTE_MODELS_DIR = PurePosixPath(OUTPUT_MOUNT_PATH) / "models"
+REMOTE_RUNS_DIR = PurePosixPath(OUTPUT_MOUNT_PATH) / "runs"
 REMOTE_EVALUATIONS_CSV = Path(OUTPUT_MOUNT_PATH) / "scaling_loss.csv"
 LOCAL_EVALUATIONS_CSV = (
     Path(__file__).resolve().parents[2] / "artifacts" / "results" / "scaling_loss.csv"
@@ -62,7 +65,7 @@ image = modal.Image.debian_slim(python_version="3.12")
 if modal.is_local():
     project_root = Path(__file__).resolve().parents[2]
     image = (
-        image.uv_sync(str(project_root), extras=["cloud"])
+        image.uv_sync(str(project_root), extras=["cloud"], frozen=True)
         .env({"PYTHONPATH": REMOTE_SOURCE_ROOT})
         .add_local_dir(project_root / "src", remote_path=REMOTE_SOURCE_ROOT)
     )
@@ -74,10 +77,10 @@ app = modal.App(APP_NAME, image=image)
 
 
 def _remote_model_path(model: str) -> str:
-    """Resolve a checkpoint name to a path inside the output Volume."""
+    """Resolve a run directory or checkpoint name to a path inside the output Volume."""
     model_path = PurePosixPath(model)
     if not model or model_path.name in {"", ".", ".."}:
-        raise ValueError("model must name a checkpoint")
+        raise ValueError("model must name a run directory or checkpoint")
     if ".." in model_path.parts:
         raise ValueError("model must not contain '..'")
 
@@ -93,9 +96,11 @@ def _remote_model_path(model: str) -> str:
 
     if model_path.parts[0] == "outputs":
         return str(PurePosixPath("/") / model_path)
-    if model_path.parts[0] == "models":
+    if model_path.parts[0] in {"models", "runs"}:
         return str(output_root / model_path)
-    return str(REMOTE_MODELS_DIR / model_path)
+    if model_path.suffix == ".pt":
+        return str(REMOTE_MODELS_DIR / model_path)
+    return str(REMOTE_RUNS_DIR / model_path)
 
 
 def _read_last_evaluation_result(csv_path: Path) -> dict[str, str]:
@@ -147,45 +152,73 @@ def _append_local_evaluation_result(
     cpu=MODAL_CPU,
     memory=MODAL_MEMORY_MB,
     timeout=MODAL_TIMEOUT_SECONDS,
+    max_containers=1,
+    single_use_containers=True,
     volumes={
         DATASET_MOUNT_PATH: dataset_volume.with_mount_options(read_only=True),
         OUTPUT_MOUNT_PATH: output_volume,
     },
 )
-def evaluate(model: str, evaluation_environment: dict[str, str]) -> dict[str, str]:
+def evaluate(
+    model: str,
+    evaluation_environment: dict[str, str],
+    *,
+    checkpoint: str = "",
+    dataset: str = "",
+    tokenizer: str = "",
+    train_tokens: int | None = None,
+) -> dict[str, str]:
     import subprocess
     import sys
 
+    unknown = set(evaluation_environment) - set(EVALUATION_ENVIRONMENT_VARIABLES)
+    if unknown:
+        raise ValueError(
+            f"unsupported evaluation environment variables: {sorted(unknown)}"
+        )
+
     remote_model = _remote_model_path(model)
-    os.environ.update(evaluation_environment)
-    os.environ["DATASET_DIR"] = DATASET_MOUNT_PATH
+    child_env = os.environ.copy()
+    child_env.update(evaluation_environment)
+    child_env["DATASET_DIR"] = DATASET_MOUNT_PATH
 
-    try:
-        subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "scaling.evaluate_base",
-                "--model",
-                remote_model,
-                "--csv",
-                str(REMOTE_EVALUATIONS_CSV),
-            ],
-            check=True,
-        )
-        evaluation_result = _read_last_evaluation_result(REMOTE_EVALUATIONS_CSV)
-    finally:
-        output_volume.commit()
-        print(
-            f"Committed evaluation outputs to Volume {OUTPUT_VOLUME_NAME!r}",
-            flush=True,
-        )
+    command = [
+        sys.executable,
+        "-m",
+        "scaling.evaluate_base",
+        "--model",
+        remote_model,
+        "--csv",
+        str(REMOTE_EVALUATIONS_CSV),
+    ]
+    if checkpoint:
+        command.extend(["--checkpoint", checkpoint])
+    if dataset:
+        command.extend(["--dataset", dataset])
+    if tokenizer:
+        command.extend(["--tokenizer", tokenizer])
+    if train_tokens is not None:
+        command.extend(["--train-tokens", str(train_tokens)])
 
+    subprocess.run(command, check=True, env=child_env)
+    evaluation_result = _read_last_evaluation_result(REMOTE_EVALUATIONS_CSV)
+    output_volume.commit()
+    print(
+        f"Committed evaluation outputs to Volume {OUTPUT_VOLUME_NAME!r}",
+        flush=True,
+    )
     return evaluation_result
 
 
 @app.local_entrypoint()
-def main(model: str, csv: str = str(LOCAL_EVALUATIONS_CSV)) -> None:
+def main(
+    model: str,
+    csv: str = str(LOCAL_EVALUATIONS_CSV),
+    checkpoint: str = "",
+    dataset: str = "",
+    tokenizer: str = "",
+    train_tokens: int | None = None,
+) -> None:
     local_csv = Path(csv).expanduser()
     _validate_evaluation_csv(local_csv)
     evaluation_environment = {
@@ -198,6 +231,13 @@ def main(model: str, csv: str = str(LOCAL_EVALUATIONS_CSV)) -> None:
         f"Starting Modal evaluation of {_remote_model_path(model)} with dataset "
         f"Volume {DATASET_VOLUME_NAME!r} and output Volume {OUTPUT_VOLUME_NAME!r}"
     )
-    evaluation_result = evaluate.remote(model, evaluation_environment)
+    evaluation_result = evaluate.remote(
+        model,
+        evaluation_environment,
+        checkpoint=checkpoint,
+        dataset=dataset,
+        tokenizer=tokenizer,
+        train_tokens=train_tokens,
+    )
     _append_local_evaluation_result(local_csv, evaluation_result)
     print(f"Appended remote evaluation result to local CSV {local_csv}")
