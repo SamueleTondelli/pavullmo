@@ -134,19 +134,23 @@ for phase in "${PHASE_LIST[@]}"; do
             ;;
     esac
 
-    export_arg="ALL,SWEEP_PHASE=${sweep_phase_arg}"
+    env_cmd=(env "SWEEP_PHASE=${sweep_phase_arg}")
     for kv in "${FORWARD_VARS[@]}"; do
-        export_arg="${export_arg},${kv}"
+        env_cmd+=("$kv")
     done
 
     cmd=(
+        "${env_cmd[@]}"
         sbatch
         --parsable
         "--job-name=${job_name}"
         "--time=${walltime}"
         "-o" "$log_file"
-        "--export=${export_arg}"
+        "--export=ALL"
     )
+    if [[ -n "${SLURM_EXCLUDE:-}" ]]; then
+        cmd+=("--exclude=${SLURM_EXCLUDE}")
+    fi
     if [[ -n "$prev_job" ]]; then
         cmd+=("--dependency=afterany:${prev_job}")
     fi

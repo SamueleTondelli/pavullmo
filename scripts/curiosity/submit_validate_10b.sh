@@ -76,19 +76,23 @@ echo
 prev_job=""
 submitted=()
 for selector in "${RUN_LIST[@]}"; do
-    export_arg="ALL,VAL10B_RUN=${selector}"
+    env_cmd=(env "VAL10B_RUN=${selector}")
     for kv in "${FORWARD_VARS[@]}"; do
-        export_arg="${export_arg},${kv}"
+        env_cmd+=("$kv")
     done
 
     cmd=(
+        "${env_cmd[@]}"
         sbatch
         --parsable
         "--job-name=pavullmo-w3-${selector}"
         "--time=${WALLTIME}"
         "-o" "${LOG_DIR}/val10b-${selector}-%j.out"
-        "--export=${export_arg}"
+        "--export=ALL"
     )
+    if [[ -n "${SLURM_EXCLUDE:-}" ]]; then
+        cmd+=("--exclude=${SLURM_EXCLUDE}")
+    fi
     if [[ -n "$prev_job" ]]; then
         cmd+=("--dependency=afterany:${prev_job}")
     fi
