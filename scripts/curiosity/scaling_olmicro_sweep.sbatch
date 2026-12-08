@@ -77,6 +77,7 @@ TRAIN_DATASET="${TRAIN_DATASET:-fineweb2-hq-filter/train_full}"
 VAL_DATASET="${VAL_DATASET:-fineweb2-hq-filter/validation}"
 SCALING_TOKENIZER="${SCALING_TOKENIZER:-16k_olmicro}"
 MAX_STEPS="${MAX_STEPS:-0}"
+GRAD_ACCUM_STEPS="${GRAD_ACCUM_STEPS:-1}"
 DIAGNOSTICS_INTERVAL="${DIAGNOSTICS_INTERVAL:-100}"
 EOS_PROBE_INTERVAL="${EOS_PROBE_INTERVAL:-100}"
 HESSIAN_PROBE_INTERVAL="${HESSIAN_PROBE_INTERVAL:-0}"
@@ -298,10 +299,10 @@ for idx in "${!FILTERED_RUNS[@]}"; do
     if [[ "$HYPERBALL" == "true" ]]; then
         mwd="0.0"
     fi
-    exact_train_tokens=$(( per_gpu_bs * NPROC_PER_NODE * 1024 * steps_eff ))
+    exact_train_tokens=$(( per_gpu_bs * NPROC_PER_NODE * GRAD_ACCUM_STEPS * 1024 * steps_eff ))
 
     echo
-    echo "=== [$run_num/${#FILTERED_RUNS[@]}] $run_name ($budget $preset per_gpu_bs=$per_gpu_bs world=$NPROC_PER_NODE steps=$steps_eff warmup=$warmup_steps tok=$exact_train_tokens lr=$lr mwd=$mwd) ==="
+    echo "=== [$run_num/${#FILTERED_RUNS[@]}] $run_name ($budget $preset per_gpu_bs=$per_gpu_bs accum=$GRAD_ACCUM_STEPS world=$NPROC_PER_NODE steps=$steps_eff warmup=$warmup_steps tok=$exact_train_tokens lr=$lr mwd=$mwd) ==="
 
     OVERRIDE_ARGS=(
         --override "name=$(toml_quote "$run_name")"
@@ -318,6 +319,7 @@ for idx in "${!FILTERED_RUNS[@]}"; do
         --override "optimizer.muon.hyperball=${HYPERBALL}"
         --override "optimizer.schedule.warmup_steps=${warmup_steps}"
         --override "training.batch_size=${per_gpu_bs}"
+        --override "training.grad_accum_steps=${GRAD_ACCUM_STEPS}"
         --override "training.max_steps=${steps_eff}"
         --override "evaluation.interval_steps=${EVAL_INTERVAL_STEPS}"
         --override "logging.diagnostics_interval=${DIAGNOSTICS_INTERVAL}"

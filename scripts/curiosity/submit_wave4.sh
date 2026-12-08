@@ -52,7 +52,7 @@ fi
 FORWARD_VARS=()
 for var in \
     DATASET_DIR OUTPUT_DIR RUNS_CSV SCALING_CSV SCALING_TOKENIZER TRAIN_DATASET VAL_DATASET \
-    MAX_STEPS EVAL_INTERVAL_STEPS CLEAN_CHECKPOINTS DIAGNOSTICS_INTERVAL EOS_PROBE_INTERVAL \
+    MAX_STEPS GRAD_ACCUM_STEPS EVAL_INTERVAL_STEPS CLEAN_CHECKPOINTS DIAGNOSTICS_INTERVAL EOS_PROBE_INTERVAL \
     HESSIAN_PROBE_INTERVAL HESSIAN_POWER_ITERS HESSIAN_PROBE_BATCH_SIZE \
     ACTIVATION_PROBE_INTERVAL ACTIVATION_PROBE_BATCH_SIZE NPROC_PER_NODE RUN_FILTER \
     WIDTHS N_BLOCKS HEAD_DIM FFN_MULT NUM_KV_RATIO SEQ_LEN LRS ADAMW_LRS MWDS MODES \
@@ -66,6 +66,9 @@ do
         FORWARD_VARS+=("${var}=${!var}")
     fi
 done
+if [[ -n "${SLURM_GPUS:-}" && -z "${GRAD_ACCUM_STEPS:-}" && "$SLURM_GPUS" =~ ^[1-9][0-9]*$ ]] && (( 8 % SLURM_GPUS == 0 )); then
+    FORWARD_VARS+=("GRAD_ACCUM_STEPS=$(( 8 / SLURM_GPUS ))")
+fi
 
 echo "=== Ordered Wave-4 (vmap muP + Residual Arch + Standardized Olmicro Scaling) Queue Plan ==="
 echo "Repository:  $REPO_DIR"
@@ -148,6 +151,9 @@ for phase in "${PHASE_LIST[@]}"; do
         "-o" "$log_file"
         "--export=ALL"
     )
+    if [[ -n "${SLURM_GPUS:-}" && "$phase" != "vmap_mup_transfer" && "$phase" != "vmap_scale_hp" ]]; then
+        cmd+=("--gres=gpu:b300:${SLURM_GPUS}" "--cpus-per-task=$(( SLURM_GPUS * 8 ))")
+    fi
     if [[ -n "${SLURM_EXCLUDE:-}" ]]; then
         cmd+=("--exclude=${SLURM_EXCLUDE}")
     fi

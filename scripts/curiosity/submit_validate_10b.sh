@@ -53,7 +53,7 @@ fi
 FORWARD_VARS=()
 for var in \
     DATASET_DIR OUTPUT_DIR RUNS_CSV TRAIN_DATASET VAL_DATASET \
-    MAX_STEPS EVAL_INTERVAL_STEPS CLEAN_CHECKPOINTS DIAGNOSTICS_INTERVAL EOS_PROBE_INTERVAL \
+    MAX_STEPS GRAD_ACCUM_STEPS EVAL_INTERVAL_STEPS CLEAN_CHECKPOINTS DIAGNOSTICS_INTERVAL EOS_PROBE_INTERVAL \
     HESSIAN_PROBE_INTERVAL HESSIAN_POWER_ITERS HESSIAN_PROBE_BATCH_SIZE \
     ACTIVATION_PROBE_INTERVAL ACTIVATION_PROBE_BATCH_SIZE \
     NPROC_PER_NODE RUN_NAME RUN_LR RUN_MLR RUN_NLM RUN_MWD RUN_HYPERBALL
@@ -62,6 +62,9 @@ do
         FORWARD_VARS+=("${var}=${!var}")
     fi
 done
+if [[ -n "${SLURM_GPUS:-}" && -z "${GRAD_ACCUM_STEPS:-}" && "$SLURM_GPUS" =~ ^[1-9][0-9]*$ ]] && (( 8 % SLURM_GPUS == 0 )); then
+    FORWARD_VARS+=("GRAD_ACCUM_STEPS=$(( 8 / SLURM_GPUS ))")
+fi
 
 echo "=== Ordered Wave-3 10B-Token Validation Queue Plan ==="
 echo "Repository:    $REPO_DIR"
@@ -90,6 +93,9 @@ for selector in "${RUN_LIST[@]}"; do
         "-o" "${LOG_DIR}/val10b-${selector}-%j.out"
         "--export=ALL"
     )
+    if [[ -n "${SLURM_GPUS:-}" ]]; then
+        cmd+=("--gres=gpu:b300:${SLURM_GPUS}" "--cpus-per-task=$(( SLURM_GPUS * 8 ))")
+    fi
     if [[ -n "${SLURM_EXCLUDE:-}" ]]; then
         cmd+=("--exclude=${SLURM_EXCLUDE}")
     fi
