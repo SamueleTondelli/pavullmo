@@ -1,0 +1,11 @@
+# Partial preset: standardized Olmicro-ratio ~25M architecture (8x SwiGLU, head_dim=128, 2:1 GQA).
+# Provide name and explicit data paths in your run config or --override.
+
+[model]
+n_blocks = 12
+embed_dim = 256
+attn_heads = 2
+num_kv_heads = 1
+ffn_dim = 2048
+seq_len = 1024
+canon_layers = false

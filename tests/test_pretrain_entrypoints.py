@@ -215,6 +215,47 @@ class OverrideTests(unittest.TestCase):
         self.assertFalse(config.checkpoint.save_training_state)
         self.assertEqual(config.distributed.strategy, "ddp")
 
+    def test_standardized_olmicro_ladder_presets_compose_cleanly(self):
+        from model import DecoderTransformer
+
+        expected_ladder = {
+            "olmicro_10m_config":  ((4,  256, 2, 1, 2048, 1024), 11_292_928,  7_098_624),
+            "olmicro_25m_config":  ((12, 256, 2, 1, 2048, 1024), 25_489_664, 21_295_360),
+            "olmicro_50m_config":  ((6,  512, 4, 2, 4096, 1024), 50_916_352, 42_527_744),
+            "olmicro_100m_config": ((13, 512, 4, 2, 4096, 1024), 100_531_456, 92_142_848),
+        }
+        for preset, (shape, exp_tot, exp_ne) in expected_ladder.items():
+            cfg = pretrain.prepare_config(
+                preset,
+                None,
+                {"name": f"olmicro-{preset}"},
+                extends=["curiosity_olmicro_scaling_config"],
+            )
+            self.assertEqual(
+                (
+                    cfg.model.n_blocks,
+                    cfg.model.embed_dim,
+                    cfg.model.attn_heads,
+                    cfg.model.num_kv_heads,
+                    cfg.model.ffn_dim,
+                    cfg.model.seq_len,
+                ),
+                shape,
+            )
+            self.assertEqual(cfg.model.vocab_size, 16384)
+            self.assertEqual(cfg.model.embed_dim // cfg.model.attn_heads, 128)
+            self.assertEqual(cfg.model.ffn_dim, 8 * cfg.model.embed_dim)
+            self.assertEqual(cfg.model.attn_heads, 2 * cfg.model.num_kv_heads)
+            self.assertTrue(cfg.model.qk_norm)
+            self.assertTrue(cfg.model.split_qkv_projections)
+            self.assertFalse(cfg.model.canon_layers)
+            self.assertEqual(cfg.distributed.strategy, "ddp")
+            m = DecoderTransformer(cfg.model)
+            tot = sum(p.numel() for p in m.parameters())
+            non_emb = tot - m.embeddings.weight.numel()
+            self.assertEqual(tot, exp_tot)
+            self.assertEqual(non_emb, exp_ne)
+
 
 class LocalEntrypointTests(unittest.TestCase):
     setUp = fixtures.TrainerTests.setUp

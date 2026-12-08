@@ -1,0 +1,62 @@
+# Shared Curiosity v2 8x B300 DDP scaling-law base preset for the standardized Olmicro ladder
+# (compose via: --config olmicro_50m_config --extends curiosity_olmicro_scaling_config).
+# Provide name, train_dataset.path, validation_dataset.path, runtime paths, and per-run steps via --override.
+
+extends = ["curiosity_config.toml"]
+
+[model]
+vocab_size = 16384
+rope_base = 10000.0
+initialization = "gpt_scaled"
+initialization_std = 0.02
+qk_norm = true
+split_qkv_projections = true
+canon_layers = false
+dropout = 0.0
+
+[optimizer]
+kind = "muon_adamw"
+lr = 0.012
+norm_lr_multiplier = 1.0
+
+[optimizer.schedule]
+kind = "wsd"
+min_lr = 0.0
+warmup_steps = 50
+decay_fraction = 0.2
+
+[optimizer.muon]
+lr_multiplier = 1.0
+weight_decay = 0.05
+
+[optimizer.adamw]
+beta1 = 0.9
+beta2 = 0.95
+eps = 1e-08
+# Without canon_layers or decay_embeddings, adamw/group_0 is empty under muon_adamw.
+weight_decay = 0.0
+
+[training]
+batch_size = 64
+grad_accum_steps = 1
+epochs = 1
+max_steps = 0
+max_grad_norm = 1.0
+z_loss_coefficient = 0.0
+seed = 42
+
+[evaluation]
+interval_steps = 250
+steps = 14
+
+[logging]
+diagnostics_interval = 50
+throughput_interval_steps = 20
+eos_probe_interval = 50
+hessian_probe_interval = 0
+activation_probe_interval = 0
+
+[checkpoint]
+interval_steps = 0
+keep_last = 1
+save_training_state = false
