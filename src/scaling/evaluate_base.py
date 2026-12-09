@@ -22,7 +22,7 @@ from model import DecoderTransformer
 from pavullmo.generate import find_checkpoint
 from pavullmo.migrate_checkpoint_config import legacy_model_config
 
-from .fit_scaling import exact_flops_per_token
+from scaling.fit_scaling import exact_flops_per_token
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
