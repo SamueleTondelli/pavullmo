@@ -90,6 +90,7 @@ echo "Host:      $(hostname -s)"
 echo "Dataset:   $DATASET_DIR/$TRAIN_DATASET"
 echo "Widths:    $WIDTHS (n_blocks=$N_BLOCKS, head_dim=$HEAD_DIM, ffn_mult=$FFN_MULT, steps=$STEPS)"
 echo "Modes:     $MODES"
+filter_healthy_gpus "$PYTHON_BIN" 1
 nvidia-smi -L
 
 "$PYTHON_BIN" "$REPO_DIR/src/pavullmo/coord_check.py" \

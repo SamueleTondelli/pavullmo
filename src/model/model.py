@@ -4,6 +4,7 @@ from collections.abc import Callable
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from config import ModelConfig
 
@@ -336,6 +337,14 @@ class TransformerBlock(nn.Module):
         return x + self.ffn_residual(x)
 
 
+def _can_activation_checkpoint(tensor: torch.Tensor) -> bool:
+    return (
+        torch.is_grad_enabled()
+        and torch._C._functorch.maybe_current_level() is None
+        and not torch._C._functorch.is_functorch_wrapped_tensor(tensor)
+    )
+
+
 class BlockAttnResGate(nn.Module):
     """Depth-wise softmax gate over completed block summaries and current partial sum."""
 
@@ -350,14 +359,25 @@ class BlockAttnResGate(nn.Module):
         self.key_norm.reset_parameters()
         nn.init.zeros_(self.query)
 
+    def _forward_impl(self, *sources: torch.Tensor) -> torch.Tensor:
+        out_dtype = sources[0].dtype
+        query = self.query.to(dtype=out_dtype)
+        logits = torch.stack(
+            [torch.matmul(self.key_norm(src), query).float() for src in sources],
+            dim=0,
+        )
+        alpha = F.softmax(logits, dim=0).to(dtype=out_dtype)
+        out = alpha[0].unsqueeze(-1) * sources[0]
+        for idx in range(1, len(sources)):
+            out = out + alpha[idx].unsqueeze(-1) * sources[idx]
+        return out
+
     def forward(self, sources: list[torch.Tensor]) -> torch.Tensor:
         if len(sources) == 1:
             return sources[0]
-        values = torch.stack(sources, dim=0)
-        keys = self.key_norm(values)
-        logits = torch.einsum("d,nbtd->nbt", self.query.float(), keys.float())
-        alpha = F.softmax(logits, dim=0).to(dtype=values.dtype)
-        return torch.einsum("nbt,nbtd->btd", alpha, values)
+        if self.training and _can_activation_checkpoint(sources[0]):
+            return checkpoint(self._forward_impl, *sources, use_reentrant=False)
+        return self._forward_impl(*sources)
 
 
 def sinkhorn_knopp(logits: torch.Tensor, iters: int) -> torch.Tensor:
@@ -404,11 +424,10 @@ class MHCSublayer(nn.Module):
         self.b_post.zero_()
         self.b_res.copy_(4.0 * torch.eye(self.streams, device=self.b_res.device, dtype=self.b_res.dtype))
 
-    def forward(
+    def _compute_mixing(
         self,
         x_streams: torch.Tensor,
-        sublayer_fn: Callable[[torch.Tensor], torch.Tensor],
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         batch_size, seq_len, n_streams, embed_dim = x_streams.shape
         flat = self.norm(x_streams.reshape(batch_size, seq_len, n_streams * embed_dim))
         h_pre = torch.sigmoid(self.alpha_pre * self.phi_pre(flat) + self.b_pre)
@@ -418,6 +437,17 @@ class MHCSublayer(nn.Module):
         ) + self.b_res
         h_res = sinkhorn_knopp(h_res_logits, self.sinkhorn_iters).to(dtype=x_streams.dtype)
         h_in = torch.einsum("bsn,bsnd->bsd", h_pre.to(dtype=x_streams.dtype), x_streams)
+        return h_in, h_res, h_post.to(dtype=x_streams.dtype)
+
+    def forward(
+        self,
+        x_streams: torch.Tensor,
+        sublayer_fn: Callable[[torch.Tensor], torch.Tensor],
+    ) -> torch.Tensor:
+        if self.training and _can_activation_checkpoint(x_streams):
+            h_in, h_res, h_post = checkpoint(self._compute_mixing, x_streams, use_reentrant=False)
+        else:
+            h_in, h_res, h_post = self._compute_mixing(x_streams)
         delta = sublayer_fn(h_in)
         x_res = torch.einsum("bsij,bsjd->bsid", h_res, x_streams)
         return x_res + torch.einsum("bsn,bsd->bsnd", h_post.to(dtype=delta.dtype), delta)

@@ -115,6 +115,7 @@ if [[ ! -f "$DATASET_DIR/$VAL_DATASET/metadata.json" ]]; then
     exit 1
 fi
 
+filter_healthy_gpus "$PYTHON_BIN" "${NPROC_PER_NODE:-}"
 ALLOCATED_GPUS="$(detect_allocated_gpus)"
 NPROC_PER_NODE="${NPROC_PER_NODE:-$ALLOCATED_GPUS}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"

@@ -93,6 +93,7 @@ fi
 RESULTS_DIR="$(dirname "$RUNS_CSV")"
 mkdir -p "$RESULTS_DIR"
 JOB_TAG="${SLURM_JOB_ID:-local}"
+filter_healthy_gpus "$PYTHON_BIN" 1
 
 run_mup_transfer() {
     local widths="${WIDTHS:-256,512,768}"
@@ -148,7 +149,7 @@ run_scale_hp() {
     local steps="${SCALE_STEPS:-250}"
     local batch_size="${SCALE_BATCH_SIZE:-8}"
     local val_batches="${VAL_BATCHES:-16}"
-    local vmap_chunk="${SCALE_VMAP_CHUNK:-18}"
+    local vmap_chunk="${SCALE_VMAP_CHUNK:-6}"
 
     echo "=== WAVE 4A (scale_hp): VMAP OLMICRO 10M-100M LR x MWD GRID ==="
     echo "Presets: $presets | LRs=$lrs | MWDs=$mwds | modes=$modes residual=$residual_kind | chunk=$vmap_chunk"

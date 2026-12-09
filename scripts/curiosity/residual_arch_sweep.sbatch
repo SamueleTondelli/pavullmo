@@ -127,6 +127,7 @@ if [[ ! -f "$DATASET_DIR/$VAL_DATASET/metadata.json" ]]; then
     exit 1
 fi
 
+filter_healthy_gpus "$PYTHON_BIN" "${NPROC_PER_NODE:-}"
 ALLOCATED_GPUS="$(detect_allocated_gpus)"
 NPROC_PER_NODE="${NPROC_PER_NODE:-$ALLOCATED_GPUS}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
@@ -244,8 +245,15 @@ for idx in "${!FILTERED_RUNS[@]}"; do
         eval_interval="$steps_eff"
     fi
 
+    per_gpu_bs_eff="$per_gpu_bs"
+    grad_accum_eff="$GRAD_ACCUM_STEPS"
+    if [[ "$residual_kind" != "standard" && "$per_gpu_bs_eff" -ge 64 && $(( per_gpu_bs_eff % 2 )) -eq 0 ]]; then
+        per_gpu_bs_eff=$(( per_gpu_bs_eff / 2 ))
+        grad_accum_eff=$(( grad_accum_eff * 2 ))
+    fi
+
     echo
-    echo "=== [$run_num/${#FILTERED_RUNS[@]}] $run_name (phase=$phase residual=$residual_kind per_gpu_bs=$per_gpu_bs steps=$steps_eff) ==="
+    echo "=== [$run_num/${#FILTERED_RUNS[@]}] $run_name (phase=$phase residual=$residual_kind per_gpu_bs=$per_gpu_bs_eff grad_accum=$grad_accum_eff steps=$steps_eff) ==="
 
     LAUNCH_ARGS=(--config "$preset")
     if [[ -n "$ext_preset" ]]; then
@@ -267,8 +275,8 @@ for idx in "${!FILTERED_RUNS[@]}"; do
         --override "optimizer.muon.adjust_lr_fn=$(toml_quote "$RUN_ADJUST_LR_FN")"
         --override "optimizer.muon.weight_decay=${RUN_MWD}"
         --override "optimizer.muon.hyperball=${RUN_HYPERBALL}"
-        --override "training.batch_size=${per_gpu_bs}"
-        --override "training.grad_accum_steps=${GRAD_ACCUM_STEPS}"
+        --override "training.batch_size=${per_gpu_bs_eff}"
+        --override "training.grad_accum_steps=${grad_accum_eff}"
         --override "training.max_steps=${steps_eff}"
         --override "evaluation.interval_steps=${eval_interval}"
         --override "logging.diagnostics_interval=${DIAGNOSTICS_INTERVAL}"

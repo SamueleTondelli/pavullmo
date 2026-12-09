@@ -177,6 +177,21 @@ ensure_hf_token_file() {
 }
 
 detect_allocated_gpus() {
+    if [[ -n "${CUDA_VISIBLE_DEVICES:-}" && "${CUDA_VISIBLE_DEVICES}" != "NoDevFiles" ]]; then
+        local -a _devs=()
+        local _d _valid=0
+        IFS=',' read -r -a _devs <<< "${CUDA_VISIBLE_DEVICES}"
+        for _d in "${_devs[@]}"; do
+            _d="${_d//[[:space:]]/}"
+            if [[ -n "$_d" ]]; then
+                _valid=$((_valid + 1))
+            fi
+        done
+        if (( _valid > 0 )); then
+            printf '%s\n' "$_valid"
+            return 0
+        fi
+    fi
     local count=""
     if command -v nvidia-smi >/dev/null 2>&1; then
         count="$(nvidia-smi -L 2>/dev/null | grep -c '^GPU ' || true)"
@@ -190,4 +205,90 @@ detect_allocated_gpus() {
         return 0
     fi
     printf '1\n'
+}
+
+filter_healthy_gpus() {
+    # Probe each visible GPU in an isolated subprocess, drop any GPU listed in
+    # EXCLUDE_CUDA_DEVICES (comma-separated physical IDs/UUIDs, e.g. "4") or
+    # failing CUDA init, and update CUDA_VISIBLE_DEVICES to the healthy subset.
+    # Fails fast if fewer than min_gpus remain (or if GPUs were lost without
+    # explicit NPROC_PER_NODE / ALLOW_DEGRADED_GPUS=1) to protect global batch parity.
+    local py_bin="${1:-${PYTHON_BIN:-python3}}"
+    local min_gpus="${2:-${NPROC_PER_NODE:-}}"
+    if [[ "${SKIP_GPU_PREFLIGHT:-0}" == "1" ]]; then
+        return 0
+    fi
+
+    local raw_devs="${CUDA_VISIBLE_DEVICES:-}"
+    if [[ -z "$raw_devs" || "$raw_devs" == "NoDevFiles" ]]; then
+        if command -v nvidia-smi >/dev/null 2>&1; then
+            raw_devs="$(nvidia-smi --query-gpu=index --format=csv,noheader 2>/dev/null | paste -sd, - || true)"
+        fi
+    fi
+    if [[ -z "$raw_devs" ]]; then
+        echo "ERROR: GPU preflight found no visible CUDA devices." >&2
+        return 1
+    fi
+
+    local -a excl_list=()
+    if [[ -n "${EXCLUDE_CUDA_DEVICES:-}" ]]; then
+        IFS=',' read -r -a excl_list <<< "${EXCLUDE_CUDA_DEVICES}"
+    fi
+
+    local -a all_devs=()
+    IFS=',' read -r -a all_devs <<< "$raw_devs"
+    local initial_count=0
+    local -a healthy_devs=()
+    local -a excluded_devs=()
+    local -a failed_devs=()
+    local dev ex is_excl
+
+    for dev in "${all_devs[@]}"; do
+        dev="${dev//[[:space:]]/}"
+        [[ -z "$dev" ]] && continue
+        initial_count=$((initial_count + 1))
+
+        is_excl=0
+        for ex in "${excl_list[@]}"; do
+            ex="${ex//[[:space:]]/}"
+            if [[ -n "$ex" && "$dev" == "$ex" ]]; then
+                is_excl=1
+                break
+            fi
+        done
+        if (( is_excl )); then
+            excluded_devs+=("$dev")
+            continue
+        fi
+
+        if CUDA_VISIBLE_DEVICES="$dev" "$py_bin" -c 'import torch; assert torch.cuda.is_available(); torch.cuda.set_device(0); x = torch.ones(1, device="cuda"); torch.cuda.synchronize(); assert float(x.item()) == 1.0' >/dev/null 2>&1; then
+            healthy_devs+=("$dev")
+        else
+            failed_devs+=("$dev")
+        fi
+    done
+
+    local healthy_count="${#healthy_devs[@]}"
+    local kept_csv=""
+    if (( healthy_count > 0 )); then
+        kept_csv="$(IFS=,; echo "${healthy_devs[*]}")"
+        export CUDA_VISIBLE_DEVICES="$kept_csv"
+    fi
+
+    echo "[gpu-preflight] initial=${raw_devs} healthy=${kept_csv:-none} (${healthy_count}/${initial_count}) excluded=${excluded_devs[*]:-none} failed=${failed_devs[*]:-none}"
+
+    if (( healthy_count == 0 )); then
+        echo "ERROR: GPU preflight found 0 healthy GPUs (excluded=${excluded_devs[*]:-none}, failed=${failed_devs[*]:-none})." >&2
+        return 1
+    fi
+
+    if [[ -n "$min_gpus" ]]; then
+        if (( healthy_count < min_gpus )); then
+            echo "ERROR: GPU preflight found ${healthy_count} healthy GPU(s) (${kept_csv}), but NPROC_PER_NODE/min_gpus=${min_gpus}." >&2
+            return 1
+        fi
+    elif (( healthy_count < initial_count )) && [[ "${ALLOW_DEGRADED_GPUS:-0}" != "1" ]]; then
+        echo "ERROR: GPU preflight dropped $((initial_count - healthy_count)) GPU(s) (excluded=${excluded_devs[*]:-none}, failed=${failed_devs[*]:-none}); refusing to silently change world size from ${initial_count} to ${healthy_count}. Set NPROC_PER_NODE or ALLOW_DEGRADED_GPUS=1 to override." >&2
+        return 1
+    fi
 }

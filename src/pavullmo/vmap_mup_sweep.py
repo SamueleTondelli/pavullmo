@@ -6,6 +6,7 @@ import argparse
 from contextlib import nullcontext
 import csv
 import dataclasses
+import gc
 import json
 import math
 from pathlib import Path
@@ -814,6 +815,9 @@ def main(argv: list[str] | None = None) -> list[dict[str, Any]]:
                 use_bf16=use_bf16,
             )
             all_rows.extend(rows)
+            gc.collect()
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
 
     _print_summary(all_rows)
 
