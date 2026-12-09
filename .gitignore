@@ -13,9 +13,8 @@ wheels/
 # Generated pre-tokenized datasets
 /dataset/ds/
 
-# Generated supervised fine-tuning datasets
+# Generated supervised fine-tuning source files and final JSONL splits
 /src/post-training/dataset/
-/src/post-training/data/italian_open_sft_chat/
 
 # Local TensorBoard runs
 /runs/

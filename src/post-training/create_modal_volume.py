@@ -1,8 +1,9 @@
-"""Validate and upload SFT inputs to a persistent Modal Volume."""
+"""Validate and upload a base checkpoint and final SFT JSONL splits to Modal."""
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 from typing import Any, Sequence
@@ -13,7 +14,7 @@ import torch
 SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_DIR = SCRIPT_DIR.parent.parent
 DEFAULT_CHECKPOINT = PROJECT_DIR.parent / "35m_tok16k_tuned_4b.pt.zip"
-DEFAULT_DATASET_DIR = SCRIPT_DIR / "dataset"
+DEFAULT_DATASET_DIR = SCRIPT_DIR / "dataset" / "splits"
 DEFAULT_VOLUME_NAME = "pavullmo-post-training-inputs"
 REMOTE_CHECKPOINT_DIR = "/checkpoints"
 REMOTE_DATASET_DIR = "/dataset"
@@ -22,7 +23,7 @@ SPLITS = ("train", "validation", "test")
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Validate and upload a base checkpoint and built SFT dataset."
+        description="Validate and upload a base checkpoint and final SFT JSONL splits."
     )
     parser.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT)
     parser.add_argument("--dataset-dir", type=Path, default=DEFAULT_DATASET_DIR)
@@ -81,51 +82,49 @@ def validate_dataset(dataset_dir: Path) -> dict[str, Any]:
             f"SFT metadata not found: {metadata_path}; run build_post_dataset.py first"
         )
     metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-    if metadata.get("format_version") != 1:
+    if metadata.get("format_version") != 2:
         raise ValueError("unsupported SFT metadata format")
 
     summaries: dict[str, Any] = {}
+    seen_ids: set[str] = set()
     for split in SPLITS:
-        artifact_path = dataset_dir / f"{split}.pt"
+        artifact_path = dataset_dir / f"{split}.jsonl"
         if not artifact_path.is_file():
             raise FileNotFoundError(f"missing SFT artifact: {artifact_path}")
-        artifact = torch.load(artifact_path, map_location="cpu", weights_only=True)
-        if artifact.get("format_version") != 1 or artifact.get("split") != split:
-            raise ValueError(f"invalid {split} artifact header")
-        examples = artifact.get("examples")
-        if not isinstance(examples, list) or not examples:
+        examples = 0
+        with artifact_path.open(encoding="utf-8") as file:
+            for line_number, line in enumerate(file, start=1):
+                if not line.strip():
+                    continue
+                try:
+                    example = json.loads(line)
+                except json.JSONDecodeError as error:
+                    raise ValueError(
+                        f"invalid JSON on {artifact_path}:{line_number}: {error}"
+                    ) from error
+                example_id = example.get("id") if isinstance(example, dict) else None
+                messages = example.get("messages") if isinstance(example, dict) else None
+                if not isinstance(example_id, str) or not example_id:
+                    raise ValueError(f"{split} contains an invalid example id")
+                if not isinstance(messages, list) or not messages:
+                    raise ValueError(f"{example_id!r} has no messages")
+                if example_id in seen_ids:
+                    raise ValueError(f"duplicate id across final splits: {example_id!r}")
+                seen_ids.add(example_id)
+                examples += 1
+        if examples == 0:
             raise ValueError(f"{split} artifact contains no examples")
 
-        ids: list[str] = []
-        tokens = 0
-        assistant_targets = 0
-        for example in examples:
-            example_id = example.get("id")
-            token_ids = example.get("token_ids")
-            loss_mask = example.get("loss_mask")
-            if not isinstance(example_id, str) or not example_id:
-                raise ValueError(f"{split} contains an invalid example id")
-            if not isinstance(token_ids, torch.Tensor) or token_ids.ndim != 1:
-                raise ValueError(f"{example_id!r} has invalid token_ids")
-            if not isinstance(loss_mask, torch.Tensor) or loss_mask.shape != token_ids.shape:
-                raise ValueError(f"{example_id!r} has invalid loss_mask")
-            if token_ids.numel() < 2 or not loss_mask.bool().any():
-                raise ValueError(f"{example_id!r} has no usable assistant targets")
-            ids.append(example_id)
-            tokens += token_ids.numel()
-            assistant_targets += int(loss_mask.sum().item())
-
         declared = metadata.get("splits", {}).get(split, {})
-        if ids != declared.get("ids"):
-            raise ValueError(f"{split} IDs do not match metadata")
-        if len(examples) != declared.get("examples") or tokens != declared.get("tokens"):
-            raise ValueError(f"{split} counts do not match metadata")
-        if assistant_targets != declared.get("assistant_targets"):
-            raise ValueError(f"{split} assistant target count does not match metadata")
+        if examples != declared.get("examples"):
+            raise ValueError(f"{split} example count does not match metadata")
+        digest = hashlib.sha256(artifact_path.read_bytes()).hexdigest()
+        if digest != declared.get("sha256"):
+            raise ValueError(f"{split} file hash does not match metadata")
         summaries[split] = {
-            "examples": len(examples),
-            "tokens": tokens,
-            "assistant_targets": assistant_targets,
+            "examples": examples,
+            "tokens": declared.get("tokens"),
+            "assistant_targets": declared.get("assistant_targets"),
             "bytes": artifact_path.stat().st_size,
         }
 

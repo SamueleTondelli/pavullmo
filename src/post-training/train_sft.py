@@ -1,4 +1,4 @@
-"""Full-parameter supervised fine-tuning with assistant-only cross-entropy."""
+"""Run full-parameter, assistant-only SFT on Modal."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import json
 import math
 import os
 import random
+import subprocess
 import sys
 from contextlib import nullcontext
 from functools import partial
@@ -16,6 +17,8 @@ from typing import Any
 
 import torch
 import torch.nn.functional as F
+import sentencepiece as spm
+import modal
 from torch.optim.lr_scheduler import LambdaLR
 from torch.utils.data import DataLoader, Dataset
 from torch.utils.tensorboard import SummaryWriter
@@ -27,6 +30,7 @@ MODEL_DIR = PROJECT_DIR / "src" / "model"
 sys.path.insert(0, str(MODEL_DIR))
 
 from model import DecoderTransformer
+from sft_data import encode_example, validate_messages
 
 
 def env_bool(name: str, default: bool) -> bool:
@@ -73,26 +77,30 @@ TENSORBOARD_FLUSH_SECS = int(os.environ.get("TENSORBOARD_FLUSH_SECS", 5))
 
 
 class SFTDataset(Dataset[dict[str, Any]]):
-    def __init__(self, path: Path, sequence_length: int) -> None:
-        artifact = torch.load(path, map_location="cpu", weights_only=True)
-        if artifact.get("format_version") != 1:
-            raise ValueError(f"unsupported SFT artifact format in {path}")
-        self.examples = artifact.get("examples")
-        if not isinstance(self.examples, list) or not self.examples:
-            raise ValueError(f"SFT artifact has no examples: {path}")
+    def __init__(
+        self,
+        path: Path,
+        tokenizer: spm.SentencePieceProcessor,
+        sequence_length: int,
+    ) -> None:
+        self.examples: list[dict[str, Any]] = []
         self.sequence_length = sequence_length
-        for example in self.examples:
-            token_ids = example["token_ids"]
-            loss_mask = example["loss_mask"]
-            if token_ids.ndim != 1 or token_ids.numel() < 2:
-                raise ValueError(f"invalid token_ids for {example['id']!r}")
-            if token_ids.numel() > sequence_length:
-                raise ValueError(
-                    f"{example['id']!r} has {token_ids.numel()} tokens, exceeding "
-                    f"checkpoint context length {sequence_length}"
-                )
-            if token_ids.shape != loss_mask.shape or not loss_mask.any():
-                raise ValueError(f"invalid loss mask for {example['id']!r}")
+        with path.open(encoding="utf-8") as file:
+            for line_number, line in enumerate(file, start=1):
+                if not line.strip():
+                    continue
+                try:
+                    example = json.loads(line)
+                except json.JSONDecodeError as error:
+                    raise ValueError(f"invalid JSON on {path}:{line_number}: {error}") from error
+                example_id = example.get("id") if isinstance(example, dict) else None
+                messages = example.get("messages") if isinstance(example, dict) else None
+                if not isinstance(example_id, str) or not isinstance(messages, list):
+                    raise ValueError(f"invalid SFT example on {path}:{line_number}")
+                validate_messages(example_id, messages)
+                self.examples.append(encode_example(example, tokenizer, sequence_length))
+        if not self.examples:
+            raise ValueError(f"SFT split contains no examples: {path}")
 
     def __len__(self) -> int:
         return len(self.examples)
@@ -282,7 +290,7 @@ def write_training_history(
     plt.close(figure)
 
 
-def main() -> None:
+def run_training() -> None:
     if not BASE_CHECKPOINT_VALUE:
         raise ValueError("set BASE_CHECKPOINT to the pretrained .pt or .pt.zip file")
     if Path(EXPERIMENT_NAME).name != EXPERIMENT_NAME or EXPERIMENT_NAME in {"", "."}:
@@ -308,14 +316,39 @@ def main() -> None:
     model, base_checkpoint, architecture = load_base_checkpoint(checkpoint_path, device)
     sequence_length = int(architecture["SEQ_LEN"])
     metadata = json.loads((DATASET_DIR / "metadata.json").read_text(encoding="utf-8"))
+    if metadata.get("format_version") != 2:
+        raise ValueError("unsupported SFT dataset format; rebuild the JSONL splits")
     if int(metadata["vocab_size"]) != int(architecture["VOCAB_SIZE"]):
         raise ValueError("SFT dataset vocabulary does not match base checkpoint")
     if int(metadata["context_length"]) > sequence_length:
         raise ValueError("SFT dataset context length exceeds base checkpoint limit")
+    for split_name in ("train", "validation", "test"):
+        split_path = DATASET_DIR / f"{split_name}.jsonl"
+        declared_hash = metadata.get("splits", {}).get(split_name, {}).get("sha256")
+        if not split_path.is_file() or sha256_file(split_path) != declared_hash:
+            raise ValueError(f"{split_name} JSONL does not match dataset metadata")
 
-    train_dataset = SFTDataset(DATASET_DIR / "train.pt", sequence_length)
-    validation_dataset = SFTDataset(DATASET_DIR / "validation.pt", sequence_length)
-    test_dataset = SFTDataset(DATASET_DIR / "test.pt", sequence_length)
+    tokenizer_path = PROJECT_DIR / "src" / "tokenizer" / "16k" / "tokenizer.model"
+    if not tokenizer_path.is_file():
+        raise FileNotFoundError(tokenizer_path)
+    tokenizer = spm.SentencePieceProcessor(model_file=str(tokenizer_path))
+    if tokenizer.vocab_size() != int(architecture["VOCAB_SIZE"]):
+        raise ValueError("tokenizer vocabulary does not match base checkpoint")
+    if sha256_file(tokenizer_path) != metadata.get("tokenizer_sha256"):
+        raise ValueError("tokenizer does not match the one used to build the dataset")
+    train_dataset = SFTDataset(DATASET_DIR / "train.jsonl", tokenizer, sequence_length)
+    validation_dataset = SFTDataset(
+        DATASET_DIR / "validation.jsonl", tokenizer, sequence_length
+    )
+    test_dataset = SFTDataset(DATASET_DIR / "test.jsonl", tokenizer, sequence_length)
+    for split_name, dataset in (
+        ("train", train_dataset),
+        ("validation", validation_dataset),
+        ("test", test_dataset),
+    ):
+        declared_count = metadata["splits"][split_name]["examples"]
+        if len(dataset) != declared_count:
+            raise ValueError(f"{split_name} example count does not match metadata")
     special_token_ids = metadata.get("special_token_ids", {})
     pad_id = int(special_token_ids.get("pad", -1))
     if pad_id < 0:
@@ -474,5 +507,171 @@ def main() -> None:
     print(f"SFT checkpoint saved to {output_path}")
 
 
+# Modal orchestration lives here so there is one SFT training entry point.
+REMOTE_SOURCE_ROOT = "/workspace/src"
+POST_TRAINING_SOURCE = f"{REMOTE_SOURCE_ROOT}/post-training"
+INPUT_MOUNT_PATH = "/inputs"
+OUTPUT_MOUNT_PATH = "/outputs"
+REMOTE_DATASET_DIR = f"{INPUT_MOUNT_PATH}/dataset"
+TENSORBOARD_PORT = 6006
+APP_NAME = "pavullmo-post-train-sft"
+INPUT_VOLUME_NAME = os.environ.get(
+    "MODAL_POST_INPUT_VOLUME_NAME", "pavullmo-post-training-inputs"
+)
+OUTPUT_VOLUME_NAME = os.environ.get(
+    "MODAL_POST_OUTPUT_VOLUME_NAME", "pavullmo-post-training-outputs"
+)
+BASE_CHECKPOINT_NAME = os.environ.get(
+    "BASE_CHECKPOINT_NAME", "35m_tok16k_tuned_4b.pt.zip"
+)
+if Path(BASE_CHECKPOINT_NAME).name != BASE_CHECKPOINT_NAME:
+    raise ValueError("BASE_CHECKPOINT_NAME must be a filename without directories")
+
+MODAL_GPU = os.environ.get("MODAL_GPU", "L4")
+MODAL_CPU = float(os.environ.get("MODAL_CPU", "4"))
+MODAL_MEMORY_MB = int(os.environ.get("MODAL_MEMORY_MB", "32768"))
+MODAL_TIMEOUT_SECONDS = int(
+    os.environ.get("MODAL_TIMEOUT_SECONDS", str(24 * 60 * 60))
+)
+SFT_ENVIRONMENT_VARIABLES = (
+    "EXPERIMENT_NAME",
+    "LR",
+    "MIN_LR",
+    "ADAM_BETA1",
+    "ADAM_BETA2",
+    "ADAM_EPS",
+    "WEIGHT_DECAY",
+    "WARMUP_STEPS",
+    "BATCH_SIZE",
+    "GRAD_ACCUM_STEPS",
+    "EPOCHS",
+    "MAX_STEPS",
+    "MAX_GRAD_NORM",
+    "VALIDATION_INTERVAL",
+    "SEED",
+    "NUM_WORKERS",
+    "COMPILE_MODEL",
+    "COMPILE_MODE",
+    "EVAL_ONLY",
+    "EVALUATE_TEST",
+    "TENSORBOARD_FLUSH_SECS",
+)
+
+image = modal.Image.debian_slim(python_version="3.12")
+if modal.is_local():
+    project_root = Path(__file__).resolve().parents[2]
+    image = (
+        image.uv_sync(str(project_root), extras=["cloud"])
+        .env({"PYTHONPATH": REMOTE_SOURCE_ROOT})
+        .add_local_dir(project_root / "src", remote_path=REMOTE_SOURCE_ROOT)
+    )
+
+input_volume = modal.Volume.from_name(INPUT_VOLUME_NAME)
+output_volume = modal.Volume.from_name(OUTPUT_VOLUME_NAME, create_if_missing=True)
+app = modal.App(APP_NAME, image=image)
+
+
+def _wait_for_tensorboard(process: subprocess.Popen[bytes], timeout_seconds: float = 30.0) -> None:
+    import socket
+    import time
+
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise RuntimeError(
+                f"TensorBoard exited during startup with code {process.returncode}"
+            )
+        try:
+            with socket.create_connection(("127.0.0.1", TENSORBOARD_PORT), timeout=0.5):
+                return
+        except OSError:
+            time.sleep(0.25)
+    raise TimeoutError(f"TensorBoard did not open port {TENSORBOARD_PORT} in time")
+
+
+def _stop_process(process: subprocess.Popen[bytes]) -> None:
+    if process.poll() is not None:
+        return
+    process.terminate()
+    try:
+        process.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=5)
+
+
+@app.function(
+    gpu=MODAL_GPU,
+    cpu=MODAL_CPU,
+    memory=MODAL_MEMORY_MB,
+    timeout=MODAL_TIMEOUT_SECONDS,
+    max_containers=1,
+    single_use_containers=True,
+    volumes={
+        INPUT_MOUNT_PATH: input_volume.with_mount_options(read_only=True),
+        OUTPUT_MOUNT_PATH: output_volume,
+    },
+)
+def train(sft_environment: dict[str, str]) -> None:
+    os.environ.update(sft_environment)
+    os.environ.update(
+        {
+            "BASE_CHECKPOINT": f"{INPUT_MOUNT_PATH}/checkpoints/{BASE_CHECKPOINT_NAME}",
+            "POST_DATASET_DIR": REMOTE_DATASET_DIR,
+            "LOG_DIR": f"{OUTPUT_MOUNT_PATH}/runs",
+            "MODEL_OUTPUT_DIR": f"{OUTPUT_MOUNT_PATH}/models",
+            "RUNS_CSV": f"{OUTPUT_MOUNT_PATH}/post_training_runs.csv",
+            "DEVICE": "cuda",
+            "MPLCONFIGDIR": "/tmp/matplotlib",
+        }
+    )
+    log_dir = Path(os.environ["LOG_DIR"])
+    log_dir.mkdir(parents=True, exist_ok=True)
+    tensorboard_process = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "tensorboard.main",
+            "--logdir",
+            str(log_dir),
+            "--host",
+            "0.0.0.0",
+            "--port",
+            str(TENSORBOARD_PORT),
+            "--reload_interval",
+            "5",
+        ]
+    )
+    try:
+        _wait_for_tensorboard(tensorboard_process)
+        with modal.forward(TENSORBOARD_PORT) as tunnel:
+            print(f"Live TensorBoard: {tunnel.url}", flush=True)
+            worker = Path(POST_TRAINING_SOURCE) / "train_sft.py"
+            subprocess.run([sys.executable, str(worker), "--worker"], check=True)
+    finally:
+        _stop_process(tensorboard_process)
+        output_volume.commit()
+        print(f"Committed SFT outputs to Volume {OUTPUT_VOLUME_NAME!r}", flush=True)
+
+
+@app.local_entrypoint()
+def main() -> None:
+    sft_environment = {
+        name: os.environ[name]
+        for name in SFT_ENVIRONMENT_VARIABLES
+        if name in os.environ
+    }
+    print(
+        f"Starting Modal SFT with input Volume {INPUT_VOLUME_NAME!r}, output "
+        f"Volume {OUTPUT_VOLUME_NAME!r}, and checkpoint {BASE_CHECKPOINT_NAME!r}"
+    )
+    train.remote(sft_environment)
+
+
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] != ["--worker"]:
+        raise SystemExit(
+            "Launch this script with `uv run --extra cloud modal run "
+            "src/post-training/train_sft.py`."
+        )
+    run_training()

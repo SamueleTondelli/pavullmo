@@ -15,7 +15,7 @@ from huggingface_hub import HfApi
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-POST_TRAINING_DIR = SCRIPT_DIR.parent.parent
+POST_TRAINING_DIR = SCRIPT_DIR.parent
 PROJECT_DIR = POST_TRAINING_DIR.parent.parent
 sys.path.insert(0, str(POST_TRAINING_DIR))
 
@@ -23,7 +23,8 @@ from sft_data import encode_example, validate_messages
 
 
 DATASET_NAME = "SerFabio89/italian-open-sft-chat-dataset"
-DEFAULT_OUTPUT_DIR = POST_TRAINING_DIR / "data" / "italian_open_sft_chat"
+SOURCE_NAME = "italian_open_sft_chat"
+DEFAULT_OUTPUT_FILE = POST_TRAINING_DIR / "dataset" / "sources" / f"{SOURCE_NAME}.jsonl"
 DEFAULT_TOKENIZER = PROJECT_DIR / "src" / "tokenizer" / "16k" / "tokenizer.model"
 SPLITS = ("train", "validation", "test")
 
@@ -34,7 +35,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--dataset-name", default=DATASET_NAME)
     parser.add_argument("--revision", help="optional Hugging Face revision or commit")
-    parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
+    parser.add_argument("--output-file", type=Path, default=DEFAULT_OUTPUT_FILE)
     parser.add_argument("--tokenizer", type=Path, default=DEFAULT_TOKENIZER)
     parser.add_argument("--context-length", type=int, default=1024)
     parser.add_argument("--length-band", action="append", dest="length_bands")
@@ -53,9 +54,12 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def normalize_record(record: dict[str, Any]) -> dict[str, Any]:
+def normalize_record(record: dict[str, Any], publisher_split: str) -> dict[str, Any]:
     return {
-        "id": record["id"],
+        "id": f"{SOURCE_NAME}:{record['id']}",
+        "source_dataset": SOURCE_NAME,
+        "source_record_id": record["id"],
+        "publisher_split": publisher_split,
         "category": record.get("category"),
         "difficulty": record.get("difficulty"),
         "teacher_role": record.get("teacher_role"),
@@ -91,16 +95,15 @@ def main() -> None:
     if missing_splits:
         raise ValueError("dataset is missing splits: " + ", ".join(missing_splits))
 
-    output_dir = args.output_dir.expanduser().resolve()
-    output_dir.mkdir(parents=True, exist_ok=True)
+    output_path = args.output_file.expanduser().resolve()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
     all_ids: set[str] = set()
     summaries: dict[str, Any] = {}
 
-    for split_name in SPLITS:
-        counters: Counter[str] = Counter()
-        kept_tokens = 0
-        output_path = output_dir / f"{split_name}.jsonl"
-        with output_path.open("w", encoding="utf-8") as output:
+    with output_path.open("w", encoding="utf-8") as output:
+        for split_name in SPLITS:
+            counters: Counter[str] = Counter()
+            kept_tokens = 0
             for source_record in dataset[split_name]:
                 counters["seen"] += 1
                 if source_record.get("length_band") not in length_bands:
@@ -118,7 +121,7 @@ def main() -> None:
                     counters["filtered_conversation_shape"] += 1
                     continue
                 try:
-                    record = normalize_record(dict(source_record))
+                    record = normalize_record(dict(source_record), split_name)
                     validate_messages(record["id"], record["messages"])
                     encoded = encode_example(record, tokenizer, args.context_length)
                 except (KeyError, TypeError, ValueError):
@@ -133,14 +136,14 @@ def main() -> None:
                 if args.max_per_split and counters["kept"] >= args.max_per_split:
                     counters["stopped_at_limit"] = 1
                     break
-        summaries[split_name] = {
-            **dict(counters),
-            "tokens": kept_tokens,
-            "path": str(output_path),
-        }
+            summaries[split_name] = {
+                **dict(counters),
+                "tokens": kept_tokens,
+            }
 
     metadata = {
         "dataset": args.dataset_name,
+        "source_name": SOURCE_NAME,
         "requested_revision": args.revision,
         "resolved_revision": resolved_revision,
         "filters": {
@@ -151,9 +154,10 @@ def main() -> None:
             "max_per_split": args.max_per_split,
         },
         "tokenizer": str(tokenizer_path),
+        "output_file": str(output_path),
         "splits": summaries,
     }
-    metadata_path = output_dir / "preparation_metadata.json"
+    metadata_path = output_path.with_suffix(".metadata.json")
     metadata_path.write_text(
         json.dumps(metadata, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
