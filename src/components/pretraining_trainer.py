@@ -11,7 +11,7 @@ import signal
 import threading
 import time
 from collections.abc import Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from itertools import islice
 from pathlib import Path
 from typing import Any, Self
@@ -20,6 +20,7 @@ import torch
 import torch.nn.functional as F
 from loguru import logger
 from pydantic import BaseModel
+from torch.nn.parallel import DistributedDataParallel
 from torch.utils.tensorboard import SummaryWriter
 
 from config import PretrainingConfig, TrainerConfig, configure_logging
@@ -379,22 +380,28 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
                 return avg_loss, {name: grad for (name, _), grad in zip(trainable_named, accum_grads)}
 
             self.model.zero_grad(set_to_none=True)
-            for inputs, targets in stashed_batches:
-                inputs_dev = inputs.to(self.device, non_blocking=True)
-                targets_dev = targets.to(self.device, non_blocking=True)
-                with torch.autocast(
-                    self.device.type, dtype=torch.bfloat16, enabled=self.device.type == "cuda",
-                ):
-                    logits = self.model(inputs_dev)
-                    loss = F.cross_entropy(logits.flatten(0, 1), targets_dev.flatten())
-                    z_loss = (
-                        logits.float().logsumexp(dim=-1).square().mean()
-                        if training.z_loss_coefficient
-                        else loss.new_zeros(())
-                    )
-                    objective = loss + training.z_loss_coefficient * z_loss
-                loss_sum_t = loss_sum_t + objective.detach().to(dtype=torch.float64)
-                (objective / grad_accum).backward()
+            ddp_no_sync = (
+                self.ddp_model.no_sync()
+                if isinstance(self.ddp_model, DistributedDataParallel)
+                else nullcontext()
+            )
+            with ddp_no_sync:
+                for inputs, targets in stashed_batches:
+                    inputs_dev = inputs.to(self.device, non_blocking=True)
+                    targets_dev = targets.to(self.device, non_blocking=True)
+                    with torch.autocast(
+                        self.device.type, dtype=torch.bfloat16, enabled=self.device.type == "cuda",
+                    ):
+                        logits = self.model(inputs_dev)
+                        loss = F.cross_entropy(logits.flatten(0, 1), targets_dev.flatten())
+                        z_loss = (
+                            logits.float().logsumexp(dim=-1).square().mean()
+                            if training.z_loss_coefficient
+                            else loss.new_zeros(())
+                        )
+                        objective = loss + training.z_loss_coefficient * z_loss
+                    loss_sum_t = loss_sum_t + objective.detach().to(dtype=torch.float64)
+                    (objective / grad_accum).backward()
             if self.distributed.enabled:
                 loss_sum_t = self.distributed.all_reduce_sum(loss_sum_t)
             grads = [

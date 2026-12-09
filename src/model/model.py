@@ -338,9 +338,12 @@ class TransformerBlock(nn.Module):
 
 
 def _can_activation_checkpoint(tensor: torch.Tensor) -> bool:
+    if not torch.is_grad_enabled():
+        return False
+    if torch.compiler.is_compiling():
+        return True
     return (
-        torch.is_grad_enabled()
-        and torch._C._functorch.maybe_current_level() is None
+        torch._C._functorch.maybe_current_level() is None
         and not torch._C._functorch.is_functorch_wrapped_tensor(tensor)
     )
 
@@ -374,6 +377,11 @@ class BlockAttnResGate(nn.Module):
 
     def forward(self, sources: list[torch.Tensor]) -> torch.Tensor:
         if len(sources) == 1:
+            if torch.is_grad_enabled():
+                zero_touch = (self.query.sum() + self.key_norm.weight.sum()).to(
+                    dtype=sources[0].dtype
+                ) * 0.0
+                return sources[0] + zero_touch
             return sources[0]
         if self.training and _can_activation_checkpoint(sources[0]):
             return checkpoint(self._forward_impl, *sources, use_reentrant=False)
