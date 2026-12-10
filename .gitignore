@@ -25,3 +25,8 @@ models
 
 # Local generated artifacts (datasets, tokenizers, checkpoints, logs, caches)
 /artifacts/
+
+# Generated post-training SFT datasets
+/src/post-training/dataset/sources/
+/src/post-training/dataset/splits/
+/src/post-training/dataset/tokenized/

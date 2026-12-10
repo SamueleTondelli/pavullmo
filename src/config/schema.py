@@ -288,3 +288,50 @@ class PretrainingConfig(TrainerConfig):
                 "optimizer.schedule.warmup_steps must be smaller than training.max_steps"
             )
         return self
+
+
+class SFTConfig(Config):
+    """Post-training SFT behavior and base checkpoint selection."""
+
+    base_checkpoint: str = ""
+    mask_prompt_tokens: bool = True
+    pad_to_max_length: bool = True
+    evaluate_test: bool = True
+
+
+class SFTEvaluationConfig(Config):
+    """Validation cadence and batch cap for SFT (zero evaluates full split)."""
+
+    interval_steps: int = Field(default=20, gt=0)
+    steps: int = Field(default=0, ge=0, description="Zero evaluates the complete split.")
+
+
+class ConfigSFT(TrainerConfig):
+    """Root configuration for supervised fine-tuning (SFT)."""
+
+    runtime: RuntimeConfig = Field(
+        default_factory=lambda: RuntimeConfig(runs_csv="artifacts/results/sft_runs.csv"),
+    )
+    train_dataset: TokenDatasetConfig = Field(
+        default_factory=lambda: TokenDatasetConfig(path="train"),
+    )
+    validation_dataset: TokenDatasetConfig = Field(
+        default_factory=lambda: TokenDatasetConfig(path="validation"),
+    )
+    test_dataset: TokenDatasetConfig = Field(
+        default_factory=lambda: TokenDatasetConfig(path="test"),
+    )
+    training: TrainingConfig = Field(default_factory=TrainingConfig)
+    evaluation: SFTEvaluationConfig = Field(default_factory=SFTEvaluationConfig)
+    sft: SFTConfig = Field(default_factory=SFTConfig)
+
+    @model_validator(mode="after")
+    def validate_run(self) -> Self:
+        if (
+            self.training.max_steps
+            and self.optimizer.schedule.warmup_steps >= self.training.max_steps
+        ):
+            raise ValueError(
+                "optimizer.schedule.warmup_steps must be smaller than training.max_steps"
+            )
+        return self

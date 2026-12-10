@@ -5,6 +5,7 @@ from .logging import configure_logging
 from .schema import (
     AdamWConfig,
     CheckpointConfig,
+    ConfigSFT,
     DistributedConfig,
     EvaluationConfig,
     LoggingConfig,
@@ -14,14 +15,17 @@ from .schema import (
     PretrainingConfig,
     RuntimeConfig,
     ScheduleConfig,
+    SFTConfig,
+    SFTEvaluationConfig,
     TokenDatasetConfig,
     TrainingConfig,
     TrainerConfig,
 )
 
 __all__ = [
-    "Config", "AdamWConfig", "CheckpointConfig", "DistributedConfig", "EvaluationConfig",
-    "TokenDatasetConfig", "LoggingConfig", "ModelConfig", "MuonConfig", "OptimizerConfig",
-    "PretrainingConfig", "RuntimeConfig", "ScheduleConfig", "TrainingConfig", "TrainerConfig",
-    "configure_logging",
+    "Config", "AdamWConfig", "CheckpointConfig", "ConfigSFT", "DistributedConfig",
+    "EvaluationConfig", "TokenDatasetConfig", "LoggingConfig", "ModelConfig",
+    "MuonConfig", "OptimizerConfig", "PretrainingConfig", "RuntimeConfig",
+    "ScheduleConfig", "SFTConfig", "SFTEvaluationConfig", "TrainingConfig",
+    "TrainerConfig", "configure_logging",
 ]
