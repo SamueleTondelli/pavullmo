@@ -289,7 +289,7 @@ def acquire_directory_lock(output_dir: Path) -> Iterator[None]:
     lock_path = output_dir / LOCK_FILENAME
     pidlock_path = output_dir / PIDLOCK_FILENAME
 
-    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o666)
     flock_acquired = False
     used_pidlock = False
     try:
@@ -315,7 +315,7 @@ def acquire_directory_lock(output_dir: Path) -> Iterator[None]:
                 pid_fd = os.open(
                     str(pidlock_path),
                     os.O_CREAT | os.O_EXCL | os.O_WRONLY,
-                    0o644,
+                    0o666,
                 )
             except FileExistsError as lock_exc:
                 existing = ""
