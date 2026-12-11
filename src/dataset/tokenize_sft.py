@@ -23,7 +23,28 @@ UINT16_MAX = 65_535
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_SPLITS_DIR = PROJECT_ROOT / "src" / "post-training" / "dataset" / "splits"
-DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "src" / "post-training" / "dataset" / "tokenized"
+DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "artifacts" / "datasets" / "tokenized"
+
+_SPLIT_FILE_CANDIDATES: dict[str, tuple[str, ...]] = {
+    "train": ("train.jsonl",),
+    "validation": ("validation.jsonl", "val.jsonl"),
+    "test": ("test.jsonl",),
+}
+
+
+class _ContextLengthExceededError(ValueError):
+    """Raised when a tokenized SFT conversation exceeds context_length."""
+
+
+def _resolve_split_file(dataset_dir: Path, split_name: str) -> Path:
+    """Locate the JSONL file for a split (supporting validation.jsonl or val.jsonl)."""
+    candidates = _SPLIT_FILE_CANDIDATES.get(split_name, (f"{split_name}.jsonl",))
+    for filename in candidates:
+        candidate = dataset_dir / filename
+        if candidate.is_file():
+            return candidate
+    expected = ", ".join(candidates)
+    raise FileNotFoundError(f"SFT {split_name} split file not found in {dataset_dir} (expected: {expected})")
 
 
 def sha256_file(path: Path) -> str:
@@ -118,7 +139,7 @@ def encode_sft_example(
     loss_mask.append(1)
 
     if len(token_ids) > context_length:
-        raise ValueError(
+        raise _ContextLengthExceededError(
             f"{example_id!r} uses {len(token_ids)} tokens, exceeding context length {context_length}"
         )
     if sum(loss_mask[1:]) < 1:
@@ -229,6 +250,7 @@ def write_sft_split(
     special_token_ids: dict[str, int],
     context_length: int,
     shard_tokens: int = DEFAULT_SHARD_TOKENS,
+    skip_overlong: bool = False,
 ) -> dict[str, Any]:
     """Tokenize one JSONL split and write binary shards, offsets, and metadata."""
     if not jsonl_path.is_file():
@@ -240,6 +262,7 @@ def write_sft_split(
     offsets = array("Q", [0])
     example_count = 0
     assistant_target_count = 0
+    skipped_overlong = 0
     min_tokens: int | None = None
     max_tokens = 0
 
@@ -253,7 +276,13 @@ def write_sft_split(
                 raise ValueError(f"invalid JSON on {jsonl_path}:{line_number}: {error}") from error
             if not isinstance(example, dict):
                 raise ValueError(f"{jsonl_path}:{line_number} must contain a JSON object")
-            token_ids, loss_mask = encode_sft_example(example, tokenizer, context_length)
+            try:
+                token_ids, loss_mask = encode_sft_example(example, tokenizer, context_length)
+            except _ContextLengthExceededError:
+                if not skip_overlong:
+                    raise
+                skipped_overlong += 1
+                continue
             writer.write(token_ids, loss_mask)
             length = len(token_ids)
             offsets.append(offsets[-1] + length)
@@ -271,7 +300,7 @@ def write_sft_split(
     offsets_bytes = offsets.tobytes()
     _atomic_write_bytes(split_dir / "offsets.bin", offsets_bytes)
 
-    metadata = {
+    metadata: dict[str, Any] = {
         "format_version": 1,
         "dataset_kind": "sft",
         "split": split_name,
@@ -308,10 +337,25 @@ def write_sft_split(
             "sha256": sha256_file(jsonl_path),
         },
     }
+    if skipped_overlong:
+        metadata["skipped_overlong"] = skipped_overlong
+        logger.warning(
+            "Skipped {} overlong examples (> {} tokens) in SFT split '{}'",
+            skipped_overlong,
+            context_length,
+            split_name,
+        )
     _atomic_write_text(
         split_dir / "metadata.json",
         json.dumps(metadata, indent=2, sort_keys=True) + "\n",
     )
+    active_shards = {entry["file"] for entry in token_shards} | {
+        entry["file"] for entry in mask_shards
+    }
+    for pattern in ("tokens-*.bin", "loss_mask-*.bin"):
+        for candidate in split_dir.glob(pattern):
+            if candidate.name not in active_shards:
+                candidate.unlink()
     logger.info(
         "Tokenized SFT split '{}' -> {} ({:,} examples, {:,} tokens, {:,} assistant targets)",
         split_name,
@@ -326,10 +370,15 @@ def write_sft_split(
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
+        "--dataset-dir",
         "--splits-dir",
+        dest="dataset_dir",
         type=Path,
         default=DEFAULT_SPLITS_DIR,
-        help=f"directory containing train/validation/test JSONL files (default: {DEFAULT_SPLITS_DIR})",
+        help=(
+            "directory containing train/validation(or val)/test JSONL files "
+            f"(default: {DEFAULT_SPLITS_DIR})"
+        ),
     )
     parser.add_argument(
         "--output-dir",
@@ -358,14 +407,21 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--strict-metadata",
         action="store_true",
-        help="require tokenizer SHA-256 to match splits-dir/metadata.json when present",
+        help="require tokenizer SHA-256 to match dataset-dir/metadata.json when present",
+    )
+    parser.add_argument(
+        "--skip-overlong",
+        action="store_true",
+        help="skip examples exceeding --context-length instead of failing",
     )
     return parser.parse_args(argv)
 
 
 def main(argv: Sequence[str] | None = None) -> None:
     args = parse_args(argv)
-    splits_dir = args.splits_dir.expanduser().resolve()
+    dataset_dir = args.dataset_dir.expanduser().resolve()
+    if not dataset_dir.is_dir():
+        raise NotADirectoryError(f"SFT dataset directory not found: {dataset_dir}")
     output_dir = args.output_dir.expanduser().resolve()
     tokenizer_path = args.tokenizer.expanduser().resolve()
     if not tokenizer_path.is_file():
@@ -375,7 +431,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     special_ids = validate_sft_tokenizer(tokenizer)
     tok_sha256 = sha256_file(tokenizer_path)
 
-    splits_meta_path = splits_dir / "metadata.json"
+    splits_meta_path = dataset_dir / "metadata.json"
     if splits_meta_path.is_file():
         splits_meta = json.loads(splits_meta_path.read_text(encoding="utf-8"))
         expected_tok_sha = splits_meta.get("tokenizer_sha256")
@@ -392,7 +448,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     for split_name in SPLITS:
         summary[split_name] = write_sft_split(
             split_name,
-            splits_dir / f"{split_name}.jsonl",
+            _resolve_split_file(dataset_dir, split_name),
             output_dir,
             tokenizer,
             tokenizer_path=tokenizer_path,
@@ -400,6 +456,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             special_token_ids=special_ids,
             context_length=args.context_length,
             shard_tokens=args.shard_tokens,
+            skip_overlong=args.skip_overlong,
         )
     _atomic_write_text(
         output_dir / "metadata.json",

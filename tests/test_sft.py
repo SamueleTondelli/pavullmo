@@ -350,6 +350,97 @@ class SFTTokenizerAndDataTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "symlink"):
             SFTDataset(link, 16)
 
+    def test_cli_defaults_and_split_resolution(self):
+        self.assertEqual(
+            tokenize_sft.DEFAULT_OUTPUT_DIR,
+            ROOT / "artifacts" / "datasets" / "tokenized",
+        )
+        args_a = tokenize_sft.parse_args([
+            "--tokenizer", "tok.model", "--dataset-dir", "raw_splits",
+        ])
+        args_b = tokenize_sft.parse_args([
+            "--tokenizer", "tok.model", "--splits-dir", "raw_splits",
+        ])
+        self.assertEqual(args_a.dataset_dir, Path("raw_splits"))
+        self.assertEqual(args_b.dataset_dir, Path("raw_splits"))
+        self.assertEqual(args_a.output_dir, tokenize_sft.DEFAULT_OUTPUT_DIR)
+        self.assertFalse(args_a.skip_overlong)
+
+        splits_dir = self.root / "custom_splits"
+        splits_dir.mkdir()
+        (splits_dir / "train.jsonl").write_text("", encoding="utf-8")
+        (splits_dir / "val.jsonl").write_text("", encoding="utf-8")
+        self.assertEqual(
+            tokenize_sft._resolve_split_file(splits_dir, "validation"),
+            splits_dir / "val.jsonl",
+        )
+        (splits_dir / "validation.jsonl").write_text("", encoding="utf-8")
+        self.assertEqual(
+            tokenize_sft._resolve_split_file(splits_dir, "validation"),
+            splits_dir / "validation.jsonl",
+        )
+        with self.assertRaises(FileNotFoundError):
+            tokenize_sft._resolve_split_file(splits_dir, "test")
+
+    def test_skip_overlong_stale_shard_cleanup_and_main_round_trip(self):
+        tok_path = ROOT / "artifacts" / "tokenizers" / "16k" / "tokenizer.model"
+        if not tok_path.is_file():
+            self.skipTest("16k tokenizer.model not present locally")
+
+        splits_dir = self.root / "jsonl_splits"
+        splits_dir.mkdir()
+        short_ex = {
+            "id": "ex_short",
+            "messages": [
+                {"role": "user", "content": "Ciao"},
+                {"role": "assistant", "content": "Ciao!"},
+            ],
+        }
+        long_ex = {
+            "id": "ex_long",
+            "messages": [
+                {"role": "user", "content": "Ripeti " + ("parola " * 80)},
+                {"role": "assistant", "content": "Ok"},
+            ],
+        }
+        (splits_dir / "train.jsonl").write_text(
+            json.dumps(short_ex) + "\n" + json.dumps(long_ex) + "\n",
+            encoding="utf-8",
+        )
+        (splits_dir / "val.jsonl").write_text(json.dumps(short_ex) + "\n", encoding="utf-8")
+        (splits_dir / "test.jsonl").write_text(json.dumps(short_ex) + "\n", encoding="utf-8")
+
+        out_dir = self.root / "tokenized_out"
+        stale_dir = out_dir / "train"
+        stale_dir.mkdir(parents=True)
+        (stale_dir / "tokens-00099.bin").write_bytes(b"stale")
+        (stale_dir / "loss_mask-00099.bin").write_bytes(b"stale")
+
+        with self.assertRaises(ValueError):
+            tokenize_sft.main([
+                "--tokenizer", str(tok_path),
+                "--dataset-dir", str(splits_dir),
+                "--output-dir", str(out_dir),
+                "--context-length", "32",
+            ])
+
+        tokenize_sft.main([
+            "--tokenizer", str(tok_path),
+            "--dataset-dir", str(splits_dir),
+            "--output-dir", str(out_dir),
+            "--context-length", "32",
+            "--skip-overlong",
+        ])
+        self.assertFalse((stale_dir / "tokens-00099.bin").exists())
+        self.assertFalse((stale_dir / "loss_mask-00099.bin").exists())
+        train_meta = json.loads((stale_dir / "metadata.json").read_text(encoding="utf-8"))
+        self.assertEqual(train_meta["example_count"], 1)
+        self.assertEqual(train_meta["skipped_overlong"], 1)
+
+        for split_name in ("train", "validation", "test"):
+            ds = SFTDataset(out_dir / split_name, 32)
+            self.assertEqual(len(ds), 1)
+
 
 class SFTTrainerTests(unittest.TestCase):
     def setUp(self):
