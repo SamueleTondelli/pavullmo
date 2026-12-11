@@ -277,6 +277,24 @@ class SFTConfigTests(unittest.TestCase):
         self.assertEqual(cfg.evaluation.steps, 0)
         self.assertEqual(cfg.runtime.dataset_dir, "artifacts/datasets/tokenized")
 
+    def test_curiosity_sft_full_preset_composes(self):
+        cfg = sft_trainer.prepare_config(
+            "curiosity_300m_sft_config",
+            None,
+            {"name": "sft-full"},
+        )
+        assert cfg is not None
+        self.assertEqual((cfg.model.n_blocks, cfg.model.embed_dim, cfg.model.num_kv_heads), (18, 768, 3))
+        self.assertEqual(cfg.optimizer.kind, "adamw")
+        self.assertEqual(cfg.optimizer.lr, 2e-5)
+        self.assertEqual(cfg.optimizer.schedule.warmup_steps, 50)
+        self.assertEqual(cfg.training.epochs, 3)
+        self.assertEqual(cfg.training.max_steps, 0)
+        self.assertEqual(cfg.evaluation.steps, 0)
+        self.assertEqual(cfg.distributed.strategy, "ddp")
+        self.assertEqual(cfg.runtime.dataset_dir, "artifacts/datasets/tokenized")
+        self.assertEqual(cfg.runtime.runs_csv, "artifacts/results/sft_runs.csv")
+
 
 class SFTTokenizerAndDataTests(unittest.TestCase):
     def setUp(self):

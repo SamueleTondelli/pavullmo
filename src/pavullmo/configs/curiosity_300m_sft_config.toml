@@ -1,0 +1,52 @@
+# Partial preset for full 8x B300 DDP SFT of the ~300M GQA model on Curiosity v2.
+# Provide name, sft.base_checkpoint, and any runtime overrides via --override or an --extends file.
+
+extends = ["300m_tuned_config.toml", "curiosity_config.toml"]
+
+[optimizer]
+kind = "adamw"
+lr = 2e-5
+
+[optimizer.adamw]
+beta1 = 0.9
+beta2 = 0.95
+eps = 1e-08
+weight_decay = 0.01
+fused = true
+
+[optimizer.schedule]
+kind = "cosine"
+min_lr = 2e-6
+warmup_steps = 50
+
+[sft]
+base_checkpoint = ""
+mask_prompt_tokens = true
+pad_to_max_length = true
+evaluate_test = true
+
+[training]
+batch_size = 4
+grad_accum_steps = 1
+epochs = 3
+max_steps = 0
+max_grad_norm = 1.0
+z_loss_coefficient = 0.0
+seed = 42
+
+[evaluation]
+interval_steps = 100
+steps = 0
+
+[logging]
+diagnostics_interval = 50
+throughput_interval_steps = 20
+
+[checkpoint]
+interval_steps = 380
+keep_last = 3
+save_training_state = true
+
+[runtime]
+dataset_dir = "artifacts/datasets/tokenized"
+runs_csv = "artifacts/results/sft_runs.csv"
