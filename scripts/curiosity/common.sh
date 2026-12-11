@@ -72,6 +72,22 @@ resolve_team_dir_optional() {
     return 0
 }
 
+resolve_log_dir() {
+    if [[ -n "${LOG_DIR:-}" ]]; then
+        export LOG_DIR
+        return 0
+    fi
+    local candidate="${CURIOSITY_TEAM_DIR:-}"
+    if [[ -z "$candidate" && ( -d "$HOME/cic-team05" || -L "$HOME/cic-team05" ) ]]; then
+        candidate="$(readlink -e "$HOME/cic-team05" 2>/dev/null || true)"
+    fi
+    if [[ -n "$candidate" && -d "$candidate" && -w "$candidate" ]]; then
+        export LOG_DIR="$candidate/logs/slurm"
+    else
+        export LOG_DIR="$HOME/logs/slurm"
+    fi
+}
+
 cleanup_job_scratch() {
     if [[ "${JOB_SCRATCH_MANAGED_BY_US:-0}" == "1" && -n "${JOB_SCRATCH:-}" ]]; then
         case "$JOB_SCRATCH" in

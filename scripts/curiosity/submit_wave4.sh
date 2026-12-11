@@ -32,7 +32,9 @@ done
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
-LOG_DIR="${LOG_DIR:-$HOME/logs/slurm}"
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/common.sh"
+resolve_log_dir
 PHASES_STR="${PHASES:-vmap_mup_transfer vmap_scale_hp residual_arch isoflops_small isoflops_large}"
 
 read -r -a PHASE_LIST <<< "$PHASES_STR"

@@ -37,8 +37,10 @@ done
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/common.sh"
 SBATCH_SCRIPT="$REPO_DIR/scripts/curiosity/lr_eos_sweep.sbatch"
-LOG_DIR="${LOG_DIR:-$HOME/logs/slurm}"
+resolve_log_dir
 PHASES_STR="${PHASES:-phase1a phase2 phase1b}"
 
 read -r -a PHASE_LIST <<< "$PHASES_STR"

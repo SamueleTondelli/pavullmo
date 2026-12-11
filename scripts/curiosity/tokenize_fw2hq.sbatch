@@ -49,7 +49,13 @@ if [[ ! -x "$PYTHON_BIN" ]]; then
 fi
 
 INPUT_DIR="${INPUT_DIR:-$CURIOSITY_TEAM_DIR/datasets/raw/fw2-hq-filtered/data}"
-TOKENIZER_PATH="${TOKENIZER_PATH:-$CURIOSITY_TEAM_DIR/tokenizers/fw2hq_16k/tokenizer.model}"
+if [[ -z "${TOKENIZER_PATH:-}" ]]; then
+    if [[ -f "$CURIOSITY_TEAM_DIR/tokenizers/.pavullmo_tokenizer_path" ]]; then
+        TOKENIZER_PATH="$(<"$CURIOSITY_TEAM_DIR/tokenizers/.pavullmo_tokenizer_path")"
+    else
+        TOKENIZER_PATH="$CURIOSITY_TEAM_DIR/tokenizers/fw2hq_16k/tokenizer.model"
+    fi
+fi
 OUTPUT_DIR="${OUTPUT_DIR:-$CURIOSITY_TEAM_DIR/datasets/tokens}"
 TRAIN_NAME="${TRAIN_NAME:-fw2hq_smoke_train}"
 VAL_NAME="${VAL_NAME:-fw2hq_smoke_val}"
