@@ -265,6 +265,55 @@ class TokenizeParquetTests(unittest.TestCase):
             )
         self.assertEqual(list(out_dir.iterdir()), [])
 
+    def test_train_tokenizer_clean_flags_preserve_whitespace_and_split_digits(self) -> None:
+        tok_dir = self.root / "tok_clean"
+        train_tokenizer.main(
+            [
+                "--parquet-dir",
+                str(self.parquet_dir),
+                "--model-prefix",
+                str(tok_dir),
+                "--vocab-size",
+                "320",
+                "--byte-budget",
+                "100000",
+                "--val-holdout-permille",
+                "200",
+                "--num-threads",
+                "1",
+                "--character-coverage",
+                "0.9995",
+                "--split-digits",
+                "--preserve-whitespace",
+            ]
+        )
+        metadata = json.loads((tok_dir / "training_metadata.json").read_text(encoding="utf-8"))
+        self.assertAlmostEqual(metadata["character_coverage"], 0.9995)
+        self.assertTrue(metadata["split_digits"])
+        self.assertTrue(metadata["preserve_whitespace"])
+
+        sp = spm.SentencePieceProcessor(model_file=str(tok_dir / "tokenizer.model"))
+        sample = "Lista:\n- 2026\n- 123456\n\nFine  qui."
+        self.assertEqual(sp.decode(sp.encode(sample, out_type=int)), sample)
+        digit_pieces = [p.replace("▁", "") for p in sp.encode("2026", out_type=str) if p.replace("▁", "")]
+        self.assertEqual(digit_pieces, ["2", "0", "2", "6"])
+
+        with self.assertRaises(ValueError):
+            train_tokenizer.main(
+                [
+                    "--parquet-dir",
+                    str(self.parquet_dir),
+                    "--model-prefix",
+                    str(self.root / "tok_bad_cc"),
+                    "--vocab-size",
+                    "320",
+                    "--byte-budget",
+                    "1000",
+                    "--character-coverage",
+                    "1.5",
+                ]
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

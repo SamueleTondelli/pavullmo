@@ -15,6 +15,7 @@
 # Optional overrides via --export=ALL,...:
 #   INPUT_DIR=... MODEL_PREFIX=... VOCAB_SIZE=16384 BYTE_BUDGET=1073741824
 #   VAL_HOLDOUT_PERMILLE=20 TEXT_COLUMN=text NUM_THREADS=16 MAX_SENTENCE_LENGTH=65536 MAX_INPUT_FILES=...
+#   CHARACTER_COVERAGE=0.9995 SPLIT_DIGITS=1 PRESERVE_WHITESPACE=1
 
 set -euo pipefail
 
@@ -54,6 +55,9 @@ VAL_HOLDOUT_PERMILLE="${VAL_HOLDOUT_PERMILLE:-20}"
 TEXT_COLUMN="${TEXT_COLUMN:-text}"
 NUM_THREADS="${NUM_THREADS:-16}"
 MAX_SENTENCE_LENGTH="${MAX_SENTENCE_LENGTH:-65536}"
+CHARACTER_COVERAGE="${CHARACTER_COVERAGE:-1.0}"
+SPLIT_DIGITS="${SPLIT_DIGITS:-0}"
+PRESERVE_WHITESPACE="${PRESERVE_WHITESPACE:-0}"
 
 if [[ ! -d "$INPUT_DIR" ]]; then
     echo "ERROR: Parquet input directory does not exist: $INPUT_DIR" >&2
@@ -72,7 +76,14 @@ cmd=(
     --text-column "$TEXT_COLUMN"
     --num-threads "$NUM_THREADS"
     --max-sentence-length "$MAX_SENTENCE_LENGTH"
+    --character-coverage "$CHARACTER_COVERAGE"
 )
+if [[ "$SPLIT_DIGITS" == "1" ]]; then
+    cmd+=(--split-digits)
+fi
+if [[ "$PRESERVE_WHITESPACE" == "1" ]]; then
+    cmd+=(--preserve-whitespace)
+fi
 if [[ -n "${MAX_INPUT_FILES:-}" ]]; then
     cmd+=(--max-input-files "$MAX_INPUT_FILES")
 fi
