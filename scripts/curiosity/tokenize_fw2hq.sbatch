@@ -50,7 +50,9 @@ fi
 
 INPUT_DIR="${INPUT_DIR:-$CURIOSITY_TEAM_DIR/datasets/raw/fw2-hq-filtered/data}"
 if [[ -z "${TOKENIZER_PATH:-}" ]]; then
-    if [[ -f "$CURIOSITY_TEAM_DIR/tokenizers/.pavullmo_tokenizer_path" ]]; then
+    if [[ -n "${TOK_NAME:-}" ]]; then
+        TOKENIZER_PATH="$CURIOSITY_TEAM_DIR/tokenizers/$TOK_NAME/tokenizer.model"
+    elif [[ -f "$CURIOSITY_TEAM_DIR/tokenizers/.pavullmo_tokenizer_path" ]]; then
         TOKENIZER_PATH="$(<"$CURIOSITY_TEAM_DIR/tokenizers/.pavullmo_tokenizer_path")"
     else
         TOKENIZER_PATH="$CURIOSITY_TEAM_DIR/tokenizers/fw2hq_16k/tokenizer.model"

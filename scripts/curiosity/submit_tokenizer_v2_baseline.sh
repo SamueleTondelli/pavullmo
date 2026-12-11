@@ -40,15 +40,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/common.sh"
-if [[ "$DRY_RUN" -eq 0 ]]; then
-    resolve_team_dir
-else
-    CURIOSITY_TEAM_DIR="${CURIOSITY_TEAM_DIR:-/home/cic-zketb/smoke_work}"
-fi
 resolve_log_dir
 
 TOK_NAME="${TOK_NAME:-fw2hq_16k_v2}"
-MODEL_PREFIX="${MODEL_PREFIX:-$CURIOSITY_TEAM_DIR/tokenizers/$TOK_NAME}"
 CHARACTER_COVERAGE="${CHARACTER_COVERAGE:-0.9995}"
 SPLIT_DIGITS="${SPLIT_DIGITS:-1}"
 PRESERVE_WHITESPACE="${PRESERVE_WHITESPACE:-1}"
@@ -81,9 +75,8 @@ fi
 
 echo "=== Tokenizer v2 + 300M Baseline Queue Plan ==="
 echo "Repository:  $REPO_DIR"
-echo "Team dir:    $CURIOSITY_TEAM_DIR"
 echo "SLURM logs:  $LOG_DIR"
-echo "Tokenizer:   $MODEL_PREFIX (cc=$CHARACTER_COVERAGE, split_digits=$SPLIT_DIGITS, preserve_whitespace=$PRESERVE_WHITESPACE)"
+echo "Tokenizer:   $TOK_NAME (cc=$CHARACTER_COVERAGE, split_digits=$SPLIT_DIGITS, preserve_whitespace=$PRESERVE_WHITESPACE)"
 echo "Dataset:     $TRAIN_NAME / $VAL_NAME (train_tokens=$TRAIN_TOKENS, val_tokens=$VAL_TOKENS)"
 echo "Pretrain:    $RUN_NAME (max_steps=$MAX_STEPS, lr=$LR, muon_wd=$MUON_WD, grad_accum=$GRAD_ACCUM_STEPS, time=$WALLTIME)"
 echo
@@ -91,7 +84,7 @@ echo
 # 1. Train tokenizer v2
 tok_cmd=(
     env
-    "MODEL_PREFIX=${MODEL_PREFIX}"
+    "TOK_NAME=${TOK_NAME}"
     "CHARACTER_COVERAGE=${CHARACTER_COVERAGE}"
     "SPLIT_DIGITS=${SPLIT_DIGITS}"
     "PRESERVE_WHITESPACE=${PRESERVE_WHITESPACE}"
@@ -117,7 +110,7 @@ fi
 # 2. Tokenize full fw2-hq-filtered with v2 tokenizer
 tokenize_cmd=(
     env
-    "TOKENIZER_PATH=${MODEL_PREFIX}/tokenizer.model"
+    "TOK_NAME=${TOK_NAME}"
     "TRAIN_NAME=${TRAIN_NAME}"
     "VAL_NAME=${VAL_NAME}"
     "TRAIN_TOKENS=${TRAIN_TOKENS}"
