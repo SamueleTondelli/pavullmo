@@ -106,12 +106,14 @@ def validate_sft_tokenizer(tokenizer: spm.SentencePieceProcessor) -> dict[str, i
     return special_ids
 
 
-def encode_sft_example(
+def _encode_sft_example_with_info(
     example: dict[str, Any],
     tokenizer: spm.SentencePieceProcessor,
     context_length: int,
-) -> tuple[list[int], list[int]]:
-    """Encode one validated SFT conversation into token IDs and assistant loss mask."""
+    *,
+    fit_turns: bool = False,
+) -> tuple[list[int], list[int], bool]:
+    """Encode one validated SFT conversation, optionally truncating at complete turn boundaries."""
     if context_length <= 1:
         raise ValueError("context_length must be greater than 1")
     example_id = example.get("id")
@@ -122,8 +124,7 @@ def encode_sft_example(
         raise ValueError(f"{example_id!r} must have a list 'messages'")
     validate_messages(example_id, messages)
 
-    token_ids = [tokenizer.bos_id()]
-    loss_mask = [0]
+    encoded_msgs: list[tuple[str, int, list[int]]] = []
     for message in messages:
         role = message["role"]
         content = message["content"].strip()
@@ -131,19 +132,77 @@ def encode_sft_example(
         if role_id == tokenizer.unk_id():
             raise ValueError(f"tokenizer does not define <{role}>")
         content_ids = tokenizer.encode(f"\n{content}\n", out_type=int)
+        encoded_msgs.append((role, role_id, content_ids))
+
+    bos_id = tokenizer.bos_id()
+    eos_id = tokenizer.eos_id()
+    token_ids = [bos_id]
+    loss_mask = [0]
+    for role, role_id, content_ids in encoded_msgs:
         learn = 1 if role == "assistant" else 0
         token_ids.extend([role_id, *content_ids])
         loss_mask.extend([learn] * (1 + len(content_ids)))
-
-    token_ids.append(tokenizer.eos_id())
+    token_ids.append(eos_id)
     loss_mask.append(1)
 
-    if len(token_ids) > context_length:
+    if len(token_ids) <= context_length:
+        if sum(loss_mask[1:]) < 1:
+            raise ValueError(f"{example_id!r} has no supervised assistant next-token targets")
+        return token_ids, loss_mask, False
+
+    if not fit_turns:
         raise _ContextLengthExceededError(
             f"{example_id!r} uses {len(token_ids)} tokens, exceeding context length {context_length}"
         )
-    if sum(loss_mask[1:]) < 1:
+
+    fit_tokens = [bos_id]
+    fit_mask = [0]
+    idx = 0
+    if encoded_msgs and encoded_msgs[0][0] == "system":
+        _, sys_rid, sys_cids = encoded_msgs[0]
+        fit_tokens.extend([sys_rid, *sys_cids])
+        fit_mask.extend([0] * (1 + len(sys_cids)))
+        idx = 1
+
+    fitted_turns = 0
+    while idx + 1 < len(encoded_msgs):
+        u_role, u_rid, u_cids = encoded_msgs[idx]
+        a_role, a_rid, a_cids = encoded_msgs[idx + 1]
+        if u_role != "user" or a_role != "assistant":
+            raise ValueError(f"{example_id!r} has unexpected turn pairing {u_role!r}/{a_role!r}")
+        pair_tokens = [u_rid, *u_cids, a_rid, *a_cids]
+        pair_mask = [0] * (1 + len(u_cids)) + [1] * (1 + len(a_cids))
+        if len(fit_tokens) + len(pair_tokens) + 1 <= context_length:
+            fit_tokens.extend(pair_tokens)
+            fit_mask.extend(pair_mask)
+            fitted_turns += 1
+            idx += 2
+        else:
+            break
+
+    if fitted_turns == 0:
+        raise _ContextLengthExceededError(
+            f"{example_id!r} first turn exceeds context length {context_length}"
+        )
+
+    fit_tokens.append(eos_id)
+    fit_mask.append(1)
+    if sum(fit_mask[1:]) < 1:
         raise ValueError(f"{example_id!r} has no supervised assistant next-token targets")
+    return fit_tokens, fit_mask, True
+
+
+def encode_sft_example(
+    example: dict[str, Any],
+    tokenizer: spm.SentencePieceProcessor,
+    context_length: int,
+    *,
+    fit_turns: bool = False,
+) -> tuple[list[int], list[int]]:
+    """Encode one validated SFT conversation into token IDs and assistant loss mask."""
+    token_ids, loss_mask, _ = _encode_sft_example_with_info(
+        example, tokenizer, context_length, fit_turns=fit_turns
+    )
     return token_ids, loss_mask
 
 
@@ -251,6 +310,7 @@ def write_sft_split(
     context_length: int,
     shard_tokens: int = DEFAULT_SHARD_TOKENS,
     skip_overlong: bool = False,
+    fit_turns: bool = False,
 ) -> dict[str, Any]:
     """Tokenize one JSONL split and write binary shards, offsets, and metadata."""
     if not jsonl_path.is_file():
@@ -263,6 +323,7 @@ def write_sft_split(
     example_count = 0
     assistant_target_count = 0
     skipped_overlong = 0
+    truncated_to_fit_turns = 0
     min_tokens: int | None = None
     max_tokens = 0
 
@@ -277,12 +338,16 @@ def write_sft_split(
             if not isinstance(example, dict):
                 raise ValueError(f"{jsonl_path}:{line_number} must contain a JSON object")
             try:
-                token_ids, loss_mask = encode_sft_example(example, tokenizer, context_length)
+                token_ids, loss_mask, was_truncated = _encode_sft_example_with_info(
+                    example, tokenizer, context_length, fit_turns=fit_turns
+                )
             except _ContextLengthExceededError:
                 if not skip_overlong:
                     raise
                 skipped_overlong += 1
                 continue
+            if was_truncated:
+                truncated_to_fit_turns += 1
             writer.write(token_ids, loss_mask)
             length = len(token_ids)
             offsets.append(offsets[-1] + length)
@@ -337,6 +402,16 @@ def write_sft_split(
             "sha256": sha256_file(jsonl_path),
         },
     }
+    if fit_turns:
+        metadata["fit_turns"] = True
+    if truncated_to_fit_turns:
+        metadata["truncated_to_fit_turns"] = truncated_to_fit_turns
+        logger.info(
+            "Truncated {} multi-turn examples at complete turn boundaries to fit {} tokens in SFT split '{}'",
+            truncated_to_fit_turns,
+            context_length,
+            split_name,
+        )
     if skipped_overlong:
         metadata["skipped_overlong"] = skipped_overlong
         logger.warning(
@@ -414,6 +489,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="skip examples exceeding --context-length instead of failing",
     )
+    parser.add_argument(
+        "--fit-turns",
+        action="store_true",
+        help=(
+            "truncate multi-turn conversations at complete (user, assistant) turn "
+            "boundaries so as many turns as possible fit within --context-length"
+        ),
+    )
     return parser.parse_args(argv)
 
 
@@ -457,31 +540,35 @@ def main(argv: Sequence[str] | None = None) -> None:
             context_length=args.context_length,
             shard_tokens=args.shard_tokens,
             skip_overlong=args.skip_overlong,
+            fit_turns=args.fit_turns,
         )
+    top_metadata: dict[str, Any] = {
+        "format_version": 1,
+        "dataset_kind": "sft_collection",
+        "context_length": args.context_length,
+        "tokenizer": {
+            "file": str(tokenizer_path),
+            "sha256": tok_sha256,
+            "vocab_size": tokenizer.vocab_size(),
+            "special_token_ids": special_ids,
+        },
+        "splits": {
+            name: {
+                "examples": meta["example_count"],
+                "tokens": meta["token_count"],
+                "assistant_targets": meta["assistant_target_count"],
+                "min_tokens": meta["min_tokens"],
+                "max_tokens": meta["max_tokens"],
+            }
+            for name, meta in summary.items()
+        },
+    }
+    if args.fit_turns:
+        top_metadata["fit_turns"] = True
     _atomic_write_text(
         output_dir / "metadata.json",
         json.dumps(
-            {
-                "format_version": 1,
-                "dataset_kind": "sft_collection",
-                "context_length": args.context_length,
-                "tokenizer": {
-                    "file": str(tokenizer_path),
-                    "sha256": tok_sha256,
-                    "vocab_size": tokenizer.vocab_size(),
-                    "special_token_ids": special_ids,
-                },
-                "splits": {
-                    name: {
-                        "examples": meta["example_count"],
-                        "tokens": meta["token_count"],
-                        "assistant_targets": meta["assistant_target_count"],
-                        "min_tokens": meta["min_tokens"],
-                        "max_tokens": meta["max_tokens"],
-                    }
-                    for name, meta in summary.items()
-                },
-            },
+            top_metadata,
             indent=2,
             sort_keys=True,
         ) + "\n",
