@@ -307,10 +307,12 @@ class TransformerBlock(nn.Module):
         self.embed_dim = embed_dim
         self.attn_norm = nn.RMSNorm(embed_dim)
         self.attn = CausalSelfAttention(config)
+        self.post_attn_norm = nn.RMSNorm(embed_dim) if config.peri_ln else nn.Identity()
         self.attn_dropout = nn.Dropout(config.dropout)
 
         self.ffn_norm = nn.RMSNorm(embed_dim)
         self.ffn = SwiGLUFFN(config)
+        self.post_ffn_norm = nn.RMSNorm(embed_dim) if config.peri_ln else nn.Identity()
         self.ffn_dropout = nn.Dropout(config.dropout)
 
         self.canon_layers = config.canon_layers
@@ -323,6 +325,7 @@ class TransformerBlock(nn.Module):
         if self.canon_layers:
             x = self.ca(x)
         x = self.attn(x)
+        x = self.post_attn_norm(x)
         return self.attn_dropout(x)
 
     def ffn_residual(self, x: torch.Tensor) -> torch.Tensor:
@@ -330,6 +333,7 @@ class TransformerBlock(nn.Module):
         if self.canon_layers:
             x = self.cc(x)
         x = self.ffn(x)
+        x = self.post_ffn_norm(x)
         return self.ffn_dropout(x)
 
     def forward(self, x):

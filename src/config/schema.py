@@ -25,6 +25,7 @@ class ModelConfig(Config):
     initialization: Literal["pytorch_default", "olmo", "gpt_scaled"] = "pytorch_default"
     initialization_std: float = Field(default=0.02, gt=0)
     qk_norm: bool = False
+    peri_ln: bool = False
     split_qkv_projections: bool = False
     canon_layers: bool = False
     attn_bias: bool = False

@@ -37,7 +37,12 @@ def norm_subgroup_name(parameter_name: str) -> str | None:
     """Split RMSNorm parameters into qk_norm, block_norm, or final_norm."""
     if ".q_norm." in parameter_name or ".k_norm." in parameter_name:
         return "qk_norm"
-    if ".attn_norm." in parameter_name or ".ffn_norm." in parameter_name:
+    if (
+        ".attn_norm." in parameter_name
+        or ".ffn_norm." in parameter_name
+        or ".post_attn_norm." in parameter_name
+        or ".post_ffn_norm." in parameter_name
+    ):
         return "block_norm"
     if parameter_name == "norm.weight":
         return "final_norm"
@@ -806,11 +811,16 @@ def compute_activation_and_sink_diagnostics(
 
         return _hook
 
-    def _capture_sublayer(in_list: list[torch.Tensor | None] | None, out_list: list[torch.Tensor | None], idx: int):
+    def _capture_sublayer(
+        in_list: list[torch.Tensor | None] | None,
+        out_list: list[torch.Tensor | None] | None,
+        idx: int,
+    ):
         def _hook(_mod: torch.nn.Module, args: tuple[Any, ...], output: torch.Tensor) -> None:
             if in_list is not None and args:
                 in_list[idx] = args[0].detach()
-            out_list[idx] = output.detach()
+            if out_list is not None:
+                out_list[idx] = output.detach()
 
         return _hook
 
@@ -819,8 +829,11 @@ def compute_activation_and_sink_diagnostics(
     try:
         handles.append(model.embeddings.register_forward_hook(_capture_hidden(0)))
         for idx, layer in enumerate(model.layers):
-            handles.append(layer.attn.register_forward_hook(_capture_sublayer(attn_inputs, attn_outs, idx)))
-            handles.append(layer.ffn.register_forward_hook(_capture_sublayer(None, ffn_outs, idx)))
+            handles.append(layer.attn.register_forward_hook(_capture_sublayer(attn_inputs, None, idx)))
+            attn_out_mod = getattr(layer, "post_attn_norm", layer.attn)
+            ffn_out_mod = getattr(layer, "post_ffn_norm", layer.ffn)
+            handles.append(attn_out_mod.register_forward_hook(_capture_sublayer(None, attn_outs, idx)))
+            handles.append(ffn_out_mod.register_forward_hook(_capture_sublayer(None, ffn_outs, idx)))
             if residual_kind == "standard":
                 handles.append(layer.register_forward_hook(_capture_hidden(idx + 1)))
             elif residual_kind == "mhc":
