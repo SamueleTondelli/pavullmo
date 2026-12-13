@@ -26,9 +26,11 @@ class ModelConfig(Config):
     initialization_std: float = Field(default=0.02, gt=0)
     qk_norm: bool = False
     peri_ln: bool = False
+    peri_ln_init: Literal["ones", "gpt_scaled"] = "ones"
     split_qkv_projections: bool = False
     canon_layers: bool = False
     attn_bias: bool = False
+    ffn_bias: bool = True
     canon_kernel_size: int = Field(default=4, gt=0)
     residual_kind: Literal["standard", "block_attnres", "mhc"] = "standard"
     attnres_blocks: int = Field(default=6, gt=0)

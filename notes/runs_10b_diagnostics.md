@@ -61,3 +61,23 @@ Comparison of the four 300M-class (18-block, `d=768`, GQA 6:3, `qk_norm=true`, `
   1. Does `final_norm` EoS (`precond_dir_sharpness ~ 1.4–2.1`) persist even when residual growth is tamed (as seen in `muon_orig` and Hyperball), because `final_norm` shrinks to counter un-decayed tied-embedding growth? If so, is it benign or does logit soft-capping / z-loss / untying embeddings help at 10B+?
   2. Does `tokv2` (`fw2hq_full_v2`) have genuinely higher `adamw_precond_sharpness_ratio` (`2.35` vs `1.13`) due to the v2 tokenizer's token-frequency distribution, and does `lr = 0.006` with `muon_lr_mult = 2.0` bring it down?
   3. At 10B scale, does `adjust_lr_fn = "original"` (tuned slightly higher in LR to offset its smaller `c_proj`/`w2` scale) close its `+0.0039` 1.6B gap while keeping residual growth 60× lower?
+
+---
+
+## 5. Follow-up Run: `tokv2_300m_periln_alr6e-3_mlr2x_mwd0.05_10b`
+
+**Result:** **-0.0095 nats better** on `fw2hq_full_v2_val` (`2.5659` vs `2.5754` for `tokv2_300m_alr4e-3_10b`; plateau `2.743` @7500, cooldown drop `-0.1768`).
+
+- **Residual & activation health (massive win even at `muon_lr=0.012`):**
+  - `layer_18/rms`: `47.2` (9–18× lower than `407` / `855`)
+  - `residual_growth_ratio`: `110.6×` (~10× lower than `1,291×` / `947×`)
+  - `coord_check/cum_delta_h_ratio_mean`: `5.41` (100–200× lower than `538` / `1,066`)
+  - `max_spikiness`: `99.7` (3–4.6× lower than `301` / `465`)
+  - `attention/sink_pos0_mean`: `0.072` (nearly 2× lower than `0.127` / `0.145`)
+  - `embeddings` RMS stayed at `0.46` (vs `0.87` at `jlr=1.2e-2`), `final_norm` stayed at `0.50` (vs `0.15`), and `attention_value` `g*w` CV dropped `0.30 → 0.15`.
+- **Two caveats observed:**
+  1. **`block_norm` grew to `1.47` RMS and drove `train/gradient_norm` spikes** (p95 `0.508`, max `0.990`, vs `0.102` / `0.138` on `tokv2_alr4e-3`; `block_norm` `g*w` CV `1.06`, `precond_dir_sharpness = 1.61`, `adamw_precond_sharpness_ratio = 2.62`, p95 `7.39`). Because `post_attn_norm`/`post_ffn_norm` have zero WD and ran at `norm_lr = 0.006`, they absorbed the sublayer-gain pressure and sat deeper in EoS.
+  2. **`attention/max_logit_global` rose to `46.0`** (vs `24.4` at `4e-3`, `37.0` at `1.2e-2`), even though `sink_pos0_mean` stayed low (`0.072`).
+- **Answers to open questions:**
+  - `final_norm` stayed healthier (`0.50` vs `0.15`), confirming decoupling AdamW LR (`6e-3` vs `1.2e-2`) prevented `final_norm` collapse, though `final_norm` `s_pre` (`1.48`) still sits near EoS.
+  - `tokv2`'s high `adamw_precond_sharpness_ratio` (`2.62`) persisted — next lever if we want to damp `block_norm` spikes without hurting Muon is testing `norm_lr_multiplier = 0.5` (`norm_lr = 0.003`) or small WD on `post_*_norm` specifically.

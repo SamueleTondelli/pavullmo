@@ -101,6 +101,39 @@ class TestPeriLN(unittest.TestCase):
             delta=0.01,
         )
 
+    def test_peri_ln_gpt_scaled_init_and_ffn_bias_false(self) -> None:
+        for init_kind in ("gpt_scaled", "pytorch_default"):
+            cfg = ModelConfig(
+                vocab_size=64,
+                n_blocks=3,
+                embed_dim=32,
+                attn_heads=4,
+                num_kv_heads=2,
+                ffn_dim=64,
+                seq_len=16,
+                initialization=init_kind,
+                qk_norm=True,
+                peri_ln=True,
+                peri_ln_init="gpt_scaled",
+                ffn_bias=False,
+                split_qkv_projections=True,
+            )
+            model = DecoderTransformer(cfg)
+            expected = 1.0 / (2 * cfg.n_blocks) ** 0.5
+            for layer in model.layers:
+                self.assertIsNone(layer.ffn.w1.bias)
+                self.assertIsNone(layer.ffn.w2.bias)
+                self.assertIsNone(layer.ffn.w3.bias)
+                self.assertTrue(
+                    torch.allclose(layer.post_attn_norm.weight, torch.full((cfg.embed_dim,), expected))
+                )
+                self.assertTrue(
+                    torch.allclose(layer.post_ffn_norm.weight, torch.full((cfg.embed_dim,), expected))
+                )
+            opt = Optimizer(OptimizerConfig(kind="muon_adamw", lr=0.006), model, total_steps=20)
+            # Only embeddings should remain in adamw/group_1 (no FFN biases).
+            self.assertEqual(len(opt.parameter_groups["adamw"][1]["params"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -292,9 +292,13 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
         """Pretraining objective, scaled for this trainer's accumulation group."""
         training = self.config.training
         loss = F.cross_entropy(logits.flatten(0, 1), targets.flatten())
-        z_loss = (logits.float().logsumexp(dim=-1).square().mean()
-                  if training.z_loss_coefficient else loss.new_zeros(()))
-        objective = loss + training.z_loss_coefficient * z_loss
+        if training.z_loss_coefficient:
+            z_loss = logits.float().logsumexp(dim=-1).square().mean()
+            objective = loss + training.z_loss_coefficient * z_loss
+        else:
+            with torch.no_grad():
+                z_loss = logits.float().logsumexp(dim=-1).square().mean()
+            objective = loss
         detached_objective = objective.detach()
         metrics["loss"] = loss.detach()
         metrics["objective"] = detached_objective
@@ -625,7 +629,8 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
                             else None
                         )
                     loss_after, g_after = self._evaluate_eager_batch_objective_and_grads(
-                        stashed_batches, use_autograd_grad=False,
+                        stashed_batches,
+                        use_autograd_grad=isinstance(self.ddp_model, DistributedDataParallel),
                     )
                     if self.distributed.is_main:
                         assert g_before is not None and deltas is not None

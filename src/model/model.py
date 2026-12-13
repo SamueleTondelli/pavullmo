@@ -286,9 +286,10 @@ class SwiGLUFFN(nn.Module):
         super().__init__()
         dim = config.embed_dim
         hidden_dim = config.ffn_dim
-        self.w1 = nn.Linear(dim, hidden_dim)
-        self.w2 = nn.Linear(hidden_dim, dim)
-        self.w3 = nn.Linear(dim, hidden_dim)
+        bias = config.ffn_bias
+        self.w1 = nn.Linear(dim, hidden_dim, bias=bias)
+        self.w2 = nn.Linear(hidden_dim, dim, bias=bias)
+        self.w3 = nn.Linear(dim, hidden_dim, bias=bias)
         self.cd = CanonFFNLayer(config) if config.canon_layers else None
 
     def forward(self, x):
@@ -314,6 +315,11 @@ class TransformerBlock(nn.Module):
         self.ffn = SwiGLUFFN(config)
         self.post_ffn_norm = nn.RMSNorm(embed_dim) if config.peri_ln else nn.Identity()
         self.ffn_dropout = nn.Dropout(config.dropout)
+        if config.peri_ln and config.peri_ln_init == "gpt_scaled":
+            post_norm_scale = 1.0 / (2 * config.n_blocks) ** 0.5
+            with torch.no_grad():
+                self.post_attn_norm.weight.fill_(post_norm_scale)
+                self.post_ffn_norm.weight.fill_(post_norm_scale)
 
         self.canon_layers = config.canon_layers
         if config.canon_layers:
@@ -475,6 +481,7 @@ class DecoderTransformer(nn.Module):
         self.initialization = config.initialization
         self.initialization_std = config.initialization_std
         self.n_blocks = config.n_blocks
+        self.peri_ln_init = config.peri_ln_init
         self.residual_kind = config.residual_kind
         self.embeddings = nn.Embedding(config.vocab_size, config.embed_dim)
         self.layers = nn.ModuleList(
@@ -532,6 +539,14 @@ class DecoderTransformer(nn.Module):
             for layer in self.layers:
                 nn.init.normal_(layer.attn.c_proj.weight, mean=0.0, std=residual_std)
                 nn.init.normal_(layer.ffn.w2.weight, mean=0.0, std=residual_std)
+
+        if self.peri_ln_init == "gpt_scaled":
+            post_norm_scale = 1.0 / (2 * self.n_blocks) ** 0.5
+            for layer in self.layers:
+                if isinstance(layer.post_attn_norm, nn.RMSNorm):
+                    layer.post_attn_norm.weight.fill_(post_norm_scale)
+                if isinstance(layer.post_ffn_norm, nn.RMSNorm):
+                    layer.post_ffn_norm.weight.fill_(post_norm_scale)
 
         # Preserve specialized zero/identity/manifold initialization for residual mixers.
         for module in self.modules():
