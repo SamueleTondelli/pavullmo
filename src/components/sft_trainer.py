@@ -54,10 +54,12 @@ def _training_signature(config: ConfigSFT) -> dict[str, Any]:
         name: _known_settings(getattr(config, name))
         for name in ("model", "optimizer", "training", "evaluation", "sft")
     }
-    # Base checkpoint weights are already captured in the checkpoint state dict,
-    # allowing mount paths to change on resume without breaking continuity.
+    # Base checkpoint weights and context-extension flags govern only initial load,
+    # allowing mount paths and older SFT resumes to remain compatible.
     signature["sft"] = {
-        key: value for key, value in signature["sft"].items() if key != "base_checkpoint"
+        key: value
+        for key, value in signature["sft"].items()
+        if key not in {"base_checkpoint", "allow_context_change"}
     }
     return signature
 
@@ -165,7 +167,9 @@ class SFTTrainer(GenericTrainer[ConfigSFT]):
                 else available
             )
             self.source_checkpoint, weights = read_base_weights(
-                self.config.sft.base_checkpoint if _load_base_checkpoint else "", self.config,
+                self.config.sft.base_checkpoint if _load_base_checkpoint else "",
+                self.config,
+                allow_context_change=self.config.sft.allow_context_change,
             )
             super().__init__(
                 self.config,

@@ -324,6 +324,7 @@ class SFTConfig(Config):
     """Post-training SFT behavior and base checkpoint selection."""
 
     base_checkpoint: str = ""
+    allow_context_change: bool = False
     mask_prompt_tokens: bool = True
     pad_to_max_length: bool = True
     evaluate_test: bool = True
