@@ -23,10 +23,12 @@ from pydantic import BaseModel
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.tensorboard import SummaryWriter
 
-from config import CheckpointConfig, ConfigSFT, ModelConfig, TrainerConfig, configure_logging
-from config.serialization import dump_toml, parse_toml
+from config import ConfigSFT, TrainerConfig, configure_logging
+from config.serialization import dump_toml
 
-from .checkpoint import CheckpointManager, model_state_from_checkpoint, optimizer_parameter_names
+from .checkpoint import (
+    CheckpointManager, matches_training_signature, optimizer_parameter_names, read_base_weights,
+)
 from .diagnostics import gradient_group_name, norm_subgroup_name
 from .generic_trainer import GenericTrainer
 from .profiling import (
@@ -37,27 +39,6 @@ from .profiling import (
     parse_profile_step_window,
 )
 from .sft_data import SFTDataset, SFTEvalDataLoader, SFTTrainDataLoader
-
-
-_STRUCTURAL_MODEL_FIELDS = (
-    "vocab_size",
-    "n_blocks",
-    "embed_dim",
-    "attn_heads",
-    "num_kv_heads",
-    "ffn_dim",
-    "seq_len",
-    "rope_base",
-    "qk_norm",
-    "split_qkv_projections",
-    "canon_layers",
-    "attn_bias",
-    "canon_kernel_size",
-    "residual_kind",
-    "attnres_blocks",
-    "mhc_streams",
-    "mhc_sinkhorn_iters",
-)
 
 
 def _known_settings(value: Any) -> Any:
@@ -112,74 +93,6 @@ def _sft_dataset_identity(dataset: SFTDataset) -> str:
         "offsets": {"count": offsets.get("count"), "sha256": offsets["sha256"]},
     }
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
-
-
-def _resolve_base_checkpoint(path_str: str) -> Path:
-    path = Path(path_str).expanduser().resolve()
-    if path.is_file():
-        return path
-    if not path.is_dir():
-        raise FileNotFoundError(f"base checkpoint not found: {path}")
-    directory = path / "checkpoints"
-    if not directory.is_dir():
-        directory = path
-    manager = CheckpointManager(CheckpointConfig(), directory)
-    try:
-        return manager.latest_checkpoint
-    except FileNotFoundError:
-        candidates = sorted(item for item in directory.glob("*.pt") if item.is_file())
-        if len(candidates) == 1:
-            return candidates[0]
-        if not candidates:
-            raise FileNotFoundError(f"no checkpoints found in {directory}") from None
-        raise ValueError(f"multiple checkpoints in {directory}; specify a file path") from None
-
-
-def _validate_base_checkpoint_model(payload: dict[str, Any], model_config: ModelConfig) -> None:
-    saved_model: ModelConfig | None = None
-    if "trainer_state" in payload:
-        text = payload.get("config_toml")
-        if not isinstance(text, str):
-            raise ValueError("base checkpoint is missing its TOML configuration")
-        data = parse_toml(text)
-        if not isinstance(data.get("model"), dict):
-            raise ValueError("base checkpoint configuration must contain a [model] section")
-        saved_model = ModelConfig.from_dict(data["model"])
-    elif isinstance(payload.get("hyperparameters"), dict):
-        hp = payload["hyperparameters"]
-        raw = {
-            "vocab_size": int(hp["VOCAB_SIZE"]),
-            "n_blocks": int(hp["N_BLOCKS"]),
-            "embed_dim": int(hp["EMBED_DIM"]),
-            "attn_heads": int(hp["ATTN_HEADS"]),
-            "num_kv_heads": int(hp.get("NUM_KV_HEADS", 0)),
-            "ffn_dim": int(hp["FFN_DIM"]),
-            "seq_len": int(hp["SEQ_LEN"]),
-            "rope_base": float(hp["ROPE_BASE"]),
-            "qk_norm": bool(hp.get("QK_NORM", False)),
-            "split_qkv_projections": bool(hp.get("SPLIT_QKV_PROJECTIONS", False)),
-            "canon_layers": bool(hp.get("CANON_LAYERS", False)),
-            "attn_bias": bool(hp.get("ATTN_BIAS", False)),
-            "canon_kernel_size": int(hp.get("CANON_KERNEL_SIZE", 4)),
-            "residual_kind": str(hp.get("RESIDUAL_KIND", "standard")),
-            "attnres_blocks": int(hp.get("ATTNRES_BLOCKS", 6)),
-            "mhc_streams": int(hp.get("MHC_STREAMS", 4)),
-            "mhc_sinkhorn_iters": int(hp.get("MHC_SINKHORN_ITERS", 20)),
-        }
-        saved_model = ModelConfig.from_dict(raw)
-
-    if saved_model is None:
-        return
-
-    mismatches = [
-        f"model.{field} ({getattr(saved_model, field)!r} != {getattr(model_config, field)!r})"
-        for field in _STRUCTURAL_MODEL_FIELDS
-        if getattr(saved_model, field) != getattr(model_config, field)
-    ]
-    if mismatches:
-        raise ValueError(
-            "base checkpoint architecture does not match config: " + ", ".join(mismatches)
-        )
 
 
 class SFTTrainer(GenericTrainer[ConfigSFT]):
@@ -251,26 +164,20 @@ class SFTTrainer(GenericTrainer[ConfigSFT]):
                 if self.config.training.max_steps
                 else available
             )
+            self.source_checkpoint, weights = read_base_weights(
+                self.config.sft.base_checkpoint if _load_base_checkpoint else "", self.config,
+            )
             super().__init__(
                 self.config,
                 total_steps=self.total_steps,
                 seed=self.config.training.seed,
                 distributed=distributed,
+                initial_weights=weights,
                 _defer_run_artifacts=_defer_run_artifacts,
             )
         except BaseException:
             distributed.destroy()
             raise
-
-        self.source_checkpoint = ""
-        if _load_base_checkpoint and self.config.sft.base_checkpoint:
-            base_path = _resolve_base_checkpoint(self.config.sft.base_checkpoint)
-            payload = torch.load(base_path, map_location="cpu", weights_only=True)
-            _validate_base_checkpoint_model(payload, self.config.model)
-            state_dict = model_state_from_checkpoint(payload)
-            self.model.load_state_dict(state_dict, strict=True)
-            self.source_checkpoint = str(base_path)
-            logger.info("Loaded SFT base checkpoint {}", self.source_checkpoint)
 
         self.global_step = 0
         self.epoch = 0
@@ -919,7 +826,7 @@ class SFTTrainer(GenericTrainer[ConfigSFT]):
         }
         if not isinstance(state, dict) or not required <= state.keys():
             raise ValueError("checkpoint trainer state is incomplete")
-        if state["training_signature"] != _training_signature(self.config):
+        if not matches_training_signature(state["training_signature"], _training_signature(self.config)):
             raise ValueError("resume training settings differ from the checkpoint")
         if state["dataset_identities"] != self.dataset_identities:
             raise ValueError("resume SFT dataset identities differ from the checkpoint")
@@ -1147,7 +1054,7 @@ class SFTTrainer(GenericTrainer[ConfigSFT]):
         config = ConfigSFT.from_toml(payload["config_toml"])
         if overrides:
             config = config.with_overrides(overrides)
-        if payload["trainer_state"].get("training_signature") != _training_signature(config):
+        if not matches_training_signature(payload["trainer_state"].get("training_signature"), _training_signature(config)):
             raise ValueError("resume training settings differ from the checkpoint")
         trainer = cls(config, _defer_run_artifacts=True, _load_base_checkpoint=False)
         try:

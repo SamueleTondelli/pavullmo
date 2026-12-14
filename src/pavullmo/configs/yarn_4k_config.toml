@@ -1,0 +1,9 @@
+# Extend a model pretrained at 1024 tokens. Supply init.base_checkpoint
+# and a new run name in the run config or via --override.
+
+[model]
+seq_len = 4096
+
+[model.rope_scaling]
+kind = "yarn"
+original_seq_len = 1024

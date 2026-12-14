@@ -158,6 +158,61 @@ Ctrl+C/SIGTERM request a complete-update stop and save. Use one writer per CSV
 and output Volume; parallel sweeps need separate output locations and a later
 coordinator merge. See [configuration details](notes/configuration.md).
 
+## Mid-training and context extension
+
+Start a new run with `init.base_checkpoint` to load only the model weights.
+Use a checkpoint file or a run directory to select its latest managed save.
+Full and weights-only checkpoints both work. Choose a new run name, the same
+tokenizer and a matching architecture. The optimizer, schedule, data cursor,
+RNG streams and step count start fresh. Use `--resume` on the new run's full
+checkpoint to continue it later. The original weights file is no longer needed.
+
+For example, save this as `midtrain.toml` in the project root and run
+`uv run python src/pavullmo/pretrain.py --config midtrain.toml`. Replace the
+example paths and tune the learning rate and step budget for your run.
+
+```toml
+extends = ["src/pavullmo/configs/10m_tuned_config.toml", "src/pavullmo/configs/yarn_4k_config.toml"]
+name = "10m_midtrain_yarn_4k"
+
+[init]
+base_checkpoint = "artifacts/runs/10m_pretrain"
+
+[train_dataset]
+path = "midtraining_16k"
+
+[validation_dataset]
+path = "validation_16k_4k"
+
+[training]
+batch_size = 4
+max_steps = 1000
+
+[optimizer]
+lr = 0.00024
+
+[optimizer.schedule]
+kind = "cosine"
+warmup_steps = 50
+min_lr = 0.000024
+```
+
+The [YaRN preset](src/pavullmo/configs/yarn_4k_config.toml) sets
+`model.seq_len = 4096`, `model.rope_scaling.kind = "yarn"` and
+`model.rope_scaling.original_seq_len = 1024`. The scaling factor is the ratio
+of these lengths. Keep the original length at 1024 for a subsequent 8192-token
+stage using 8× scaling. YaRN defaults to `beta_fast = 32.0`, `beta_slow = 1.0`
+and `attention_factor = "auto"`, which multiplies each rotated query and key by
+`1 + 0.1 * ln(factor)`. A positive number overrides this multiplier.
+Use `kind = "linear"` for uniform position interpolation or `"none"` (default)
+for ordinary RoPE with the configured `model.rope_base`.
+
+Flat token streams can be reblocked at the new length. Fixed validation samples
+must match it, and `evaluation.steps` must cover all their batches. For Modal,
+use a base checkpoint path accessible inside the container, such as
+`/outputs/runs/10m_pretrain`. Saved model configs include the scaling settings
+for generation and evaluation. Use the same settings for subsequent SFT.
+
 ## Generation
 
 Pass the saved run directory and its matching SentencePiece tokenizer:

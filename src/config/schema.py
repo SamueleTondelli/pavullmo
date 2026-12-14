@@ -4,12 +4,28 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from typing import Any, Literal, Self
+from typing import Annotated, Any, Literal, Self
 
 from loguru import logger
 from pydantic import Field, model_validator
 
 from .base import Config
+
+
+class RoPEScalingConfig(Config):
+    kind: Literal["none", "linear", "yarn"] = "none"
+    original_seq_len: int = Field(default=0, ge=0, description="Required when scaling is enabled.")
+    beta_fast: float = Field(default=32.0, gt=0)
+    beta_slow: float = Field(default=1.0, gt=0)
+    attention_factor: Literal["auto"] | Annotated[float, Field(gt=0)] = "auto"
+
+    @model_validator(mode="after")
+    def validate_scaling(self) -> Self:
+        if self.kind != "none" and not self.original_seq_len:
+            raise ValueError("model.rope_scaling.original_seq_len is required for scaling")
+        if self.kind == "yarn" and self.beta_fast <= self.beta_slow:
+            raise ValueError("YaRN requires beta_fast > beta_slow")
+        return self
 
 
 class ModelConfig(Config):
@@ -22,6 +38,7 @@ class ModelConfig(Config):
     seq_len: int = Field(default=1024, gt=0)
     dropout: float = Field(default=0.0, ge=0, le=1)
     rope_base: float = Field(default=10000.0, gt=0)
+    rope_scaling: RoPEScalingConfig = Field(default_factory=RoPEScalingConfig)
     initialization: Literal["pytorch_default", "olmo", "gpt_scaled"] = "pytorch_default"
     initialization_std: float = Field(default=0.02, gt=0)
     qk_norm: bool = False
@@ -42,6 +59,10 @@ class ModelConfig(Config):
             raise ValueError("each attention head must have an even dimension for RoPE")
         if self.num_kv_heads and self.attn_heads % self.num_kv_heads:
             raise ValueError("model.num_kv_heads must divide model.attn_heads")
+        if self.rope_scaling.kind != "none" and self.rope_scaling.original_seq_len > self.seq_len:
+            raise ValueError("model.rope_scaling.original_seq_len must not exceed model.seq_len")
+        if self.rope_scaling.kind == "yarn" and self.rope_base <= 1:
+            raise ValueError("YaRN requires model.rope_base > 1")
         return self
 
 
@@ -213,9 +234,16 @@ class TrainerConfig(Config):
         return self
 
 
+class InitConfig(Config):
+    """Optional weight initialization for a fresh pretraining run."""
+
+    base_checkpoint: str = ""
+
+
 class PretrainingConfig(TrainerConfig):
     """Root configuration for next-token pretraining."""
 
+    init: InitConfig = Field(default_factory=InitConfig)
     train_dataset: TokenDatasetConfig = Field(
         default_factory=lambda: TokenDatasetConfig(path="train_10m"),
     )

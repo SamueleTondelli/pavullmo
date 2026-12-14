@@ -26,8 +26,9 @@ def small_config(**overrides):
 
 
 def save_legacy(path, model, *, omitted=(), string_values=False):
+    # Legacy hyperparameters were flat and predated RoPE scaling.
     values = {name.upper(): value for name, value in model.config.to_dict().items()
-              if name not in omitted}
+              if name not in omitted and name != "rope_scaling"}
     if string_values:
         values = {name: str(value) for name, value in values.items()}
     # Training settings must not be mistaken for model settings or carried into

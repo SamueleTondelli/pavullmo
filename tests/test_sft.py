@@ -576,6 +576,27 @@ class SFTTrainerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "embed_dim"):
             SFTTrainer(bad_cfg.with_overrides({"sft.base_checkpoint": str(base_ckpt)}))
 
+    def test_sft_preserves_base_rope_scaling_and_accepts_older_resumes(self):
+        base = self.make_trainer(name="unscaled")
+        path = base.save_checkpoint()
+        payload = torch.load(path, map_location="cpu", weights_only=True)
+        payload["trainer_state"]["training_signature"]["model"].pop("rope_scaling")
+        torch.save(payload, path)
+        with SFTTrainer.from_checkpoint(path) as restored:
+            self.assertEqual(restored.config.model.rope_scaling.kind, "none")
+
+        scaled = base.config.with_overrides({
+            "name": "scaled", "model.rope_scaling.kind": "yarn",
+            "model.rope_scaling.original_seq_len": 8,
+        })
+        with SFTTrainer(scaled) as trainer:
+            scaled_path = trainer.save_checkpoint()
+        overrides = {"name": "from-scaled", "sft.base_checkpoint": str(scaled_path)}
+        with self.assertRaisesRegex(ValueError, "rope_scaling"):
+            SFTTrainer(base.config.with_overrides(overrides))
+        with SFTTrainer(scaled.with_overrides(overrides)) as initialized:
+            self.assertEqual(initialized.source_checkpoint, str(scaled_path))
+
     def test_train_validate_test_csv_and_exact_resume(self):
         full = self.make_trainer(name="full-sft", batch_size=2, grad_accum_steps=1, max_steps=4)
         full.train()

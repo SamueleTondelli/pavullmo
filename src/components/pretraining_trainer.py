@@ -26,7 +26,9 @@ from torch.utils.tensorboard import SummaryWriter
 from config import PretrainingConfig, TrainerConfig, configure_logging
 from config.serialization import dump_toml
 
-from .checkpoint import CheckpointManager, optimizer_parameter_names
+from .checkpoint import (
+    CheckpointManager, matches_training_signature, optimizer_parameter_names, read_base_weights,
+)
 from .data import TokenBlockDataset, TrainDataLoader, ValidationDataLoader
 from .diagnostics import (
     all_reduce_tensors_avg,
@@ -101,7 +103,7 @@ def _matches_training_signature(saved: Any, config: PretrainingConfig) -> bool:
         ):
             model_patch.setdefault(key, default)
         saved = {**saved, "model": model_patch}
-    return saved == _training_signature(config)
+    return matches_training_signature(saved, _training_signature(config))
 
 
 def _dataset_identity(dataset: TokenBlockDataset) -> str:
@@ -125,7 +127,10 @@ def _dataset_identity(dataset: TokenBlockDataset) -> str:
 class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
     """Own the components, training loop and mutable progress of one run."""
 
-    def __init__(self, config: PretrainingConfig, *, _defer_run_artifacts: bool = False):
+    def __init__(
+        self, config: PretrainingConfig, *, _defer_run_artifacts: bool = False,
+        _load_base_checkpoint: bool = True,
+    ):
         self.config = PretrainingConfig.model_validate(
             config.to_dict(), context={"warn_unknown_config": False},
         )
@@ -169,11 +174,16 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
             self.optimizer_steps_per_epoch = len(self.train_loader) // self.config.training.grad_accum_steps
             available = self.optimizer_steps_per_epoch * self.config.training.epochs
             self.total_steps = min(available, self.config.training.max_steps) if self.config.training.max_steps else available
+            self.source_checkpoint, weights = read_base_weights(
+                self.config.init.base_checkpoint if _load_base_checkpoint else "",
+                self.config, allow_context_change=True,
+            )
             super().__init__(
                 self.config,
                 total_steps=self.total_steps,
                 seed=self.config.training.seed,
                 distributed=distributed,
+                initial_weights=weights,
                 _defer_run_artifacts=_defer_run_artifacts,
             )
         except BaseException:
@@ -188,7 +198,6 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
         self.validation_loss: float | None = None
         self.best_validation_loss: float | None = None
         self.last_validation_step = 0
-        self.source_checkpoint = ""
         self._at_update_boundary = True
         self._running = False
         self._stop_requested = False
@@ -1151,7 +1160,7 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
             config = config.with_overrides(overrides)
         if not _matches_training_signature(payload["trainer_state"].get("training_signature"), config):
             raise ValueError("resume training settings differ from the checkpoint")
-        trainer = cls(config, _defer_run_artifacts=True)
+        trainer = cls(config, _defer_run_artifacts=True, _load_base_checkpoint=False)
         try:
             trainer.load_state_dict(payload["trainer_state"])
         except BaseException:

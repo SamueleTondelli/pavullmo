@@ -60,6 +60,7 @@ class GenericTrainer[ConfigT: TrainerConfig]:
         total_steps: int,
         seed: int,
         distributed: DistributedContext | None = None,
+        initial_weights: Mapping[str, torch.Tensor] | None = None,
         _defer_run_artifacts: bool = False,
     ):
         self.config = type(config).model_validate(
@@ -104,6 +105,8 @@ class GenericTrainer[ConfigT: TrainerConfig]:
             self.model = DecoderTransformer(self.config.model).to(
                 self.device, dtype=torch.float32
             )
+            if initial_weights is not None:
+                self.model.load_state_dict(initial_weights, strict=True)
             parameter_count = sum(
                 parameter.numel() for parameter in self.model.parameters()
             )

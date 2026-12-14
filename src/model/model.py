@@ -101,19 +101,47 @@ class CanonFFNLayer(CausalDepthwiseConv):
         super().__init__(2 * config.ffn_dim, config.canon_kernel_size)
 
 
+def _rope_frequencies(config: ModelConfig, head_dim: int) -> tuple[torch.Tensor, float]:
+    """Return one frequency per rotary pair and the multiplier for each of Q and K."""
+    inv_freq = config.rope_base ** (
+        -torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim
+    )
+    scaling = config.rope_scaling
+    if scaling.kind == "none":
+        return inv_freq, 1.0
+    factor = config.seq_len / scaling.original_seq_len
+    if scaling.kind == "linear":
+        return inv_freq / factor, 1.0
+
+    # YaRN (arXiv:2309.00071). Keep fast pairs unchanged and interpolate
+    # slow pairs, blending linearly between the two rotation thresholds.
+    def pair_index(rotations: float) -> float:
+        return head_dim * math.log(scaling.original_seq_len / (2 * math.pi * rotations)) / (
+            2 * math.log(config.rope_base)
+        )
+
+    low = max(0, math.floor(pair_index(scaling.beta_fast)))
+    high = math.ceil(pair_index(scaling.beta_slow))
+    pairs = torch.arange(head_dim // 2, dtype=torch.float32)
+    if high <= 0:
+        ramp = torch.ones_like(pairs)
+    else:
+        ramp = ((pairs - low) / (high - low)).clamp(0, 1)
+    attention_factor = scaling.attention_factor
+    if attention_factor == "auto":
+        attention_factor = 1.0 + 0.1 * math.log(factor)
+    return torch.lerp(inv_freq, inv_freq / factor, ramp), attention_factor
+
+
 class RoPE(nn.Module):
     def __init__(self, config: ModelConfig):
         super().__init__()
         seq_len = config.seq_len
         head_dim = config.embed_dim // config.attn_heads
-        base = config.rope_base
         self.seq_len = seq_len
         self.head_dim = head_dim
 
-        # pre-compute RoPE frequencies
-        inv_freq = base ** (
-            -torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim
-        )
+        inv_freq, attention_factor = _rope_frequencies(config, head_dim)
 
         positions = torch.arange(seq_len, dtype=torch.float32)
         # [seq_len, head_dim / 2]
@@ -125,6 +153,9 @@ class RoPE(nn.Module):
 
         cos = angles.cos()
         sin = angles.sin()
+        if attention_factor != 1.0:
+            cos.mul_(attention_factor)
+            sin.mul_(attention_factor)
 
         self.register_buffer("rope_cos", cos, persistent=False)
         self.register_buffer("rope_sin", sin, persistent=False)

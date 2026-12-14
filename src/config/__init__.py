@@ -8,11 +8,13 @@ from .schema import (
     ConfigSFT,
     DistributedConfig,
     EvaluationConfig,
+    InitConfig,
     LoggingConfig,
     ModelConfig,
     MuonConfig,
     OptimizerConfig,
     PretrainingConfig,
+    RoPEScalingConfig,
     RuntimeConfig,
     ScheduleConfig,
     SFTConfig,
@@ -24,8 +26,8 @@ from .schema import (
 
 __all__ = [
     "Config", "AdamWConfig", "CheckpointConfig", "ConfigSFT", "DistributedConfig",
-    "EvaluationConfig", "TokenDatasetConfig", "LoggingConfig", "ModelConfig",
-    "MuonConfig", "OptimizerConfig", "PretrainingConfig", "RuntimeConfig",
+    "EvaluationConfig", "InitConfig", "TokenDatasetConfig", "LoggingConfig", "ModelConfig",
+    "MuonConfig", "OptimizerConfig", "PretrainingConfig", "RoPEScalingConfig", "RuntimeConfig",
     "ScheduleConfig", "SFTConfig", "SFTEvaluationConfig", "TrainingConfig",
     "TrainerConfig", "configure_logging",
 ]

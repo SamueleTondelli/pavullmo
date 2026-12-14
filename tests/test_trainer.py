@@ -23,7 +23,7 @@ from config.serialization import dump_toml
 from components.checkpoint import CheckpointManager
 from components.pretraining_trainer import PretrainingTrainer, _matches_training_signature
 from evaluation import inspect_attention_sinks
-from pavullmo import coord_check
+from pavullmo import coord_check, generate
 
 
 class TrainerTests(unittest.TestCase):
@@ -163,12 +163,67 @@ class TrainerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "vocabulary"):
             self.trainer()
 
+    def test_midtraining_fresh_state_and_independent_resume(self):
+        base = self.trainer()
+        self.update(base)
+        path = base.save_checkpoint()
+        self.artifact("long", 257)
+        config = self.config().with_overrides({
+            "name": "long", "init.base_checkpoint": str(base.run_dir),
+            "model.seq_len": 16, "model.rope_scaling.kind": "yarn",
+            "model.rope_scaling.original_seq_len": 8, "train_dataset.path": "long",
+            "optimizer.lr": 0.0001, "training.max_steps": 3, "training.seed": 123,
+        })
+        trainer = self.trainer(config)
+        self.assertEqual(trainer.source_checkpoint, str(path))
+        self.assert_state_equal(base.model.state_dict(), trainer.model.state_dict())
+        self.assertEqual((trainer.global_step, trainer.next_batch, trainer.tokens_seen), (0, 0, 0))
+        self.assertEqual(trainer.total_steps, 3)
+        self.assertFalse(trainer.optimizer.optimizers["adamw"].state)
+        self.assertEqual(trainer.optimizer.schedulers["adamw"].last_epoch, 0)
+        with self.stop_at(trainer, 1):
+            trainer.train()
+        extended = trainer.checkpoints.latest_checkpoint
+        self.assertEqual(CheckpointManager.read(extended)["source_checkpoint"], str(path))
+        path.unlink()
+        loaded, _, context = generate.load_model(trainer.run_dir, torch.device("cpu"))
+        self.assertEqual(context, 16)
+        inputs = torch.arange(16).unsqueeze(0)
+        torch.testing.assert_close(loaded(inputs), trainer.model.eval()(inputs), rtol=0, atol=0)
+        trainer.model.train()
+        with self.assertRaisesRegex(ValueError, "training settings differ"):
+            self.resume(extended, overrides={"model.rope_scaling.kind": "linear"})
+        restored = self.resume(extended)
+        self.assertEqual(restored.global_step, 1)
+        restored.train()
+        self.assertEqual(restored.global_step, 3)
+        self.assertEqual(restored.tokens_seen, 3 * 2 * 2 * 16)
+
+    def test_weights_only_initialization_and_architecture_checks(self):
+        base = self.trainer(self.config().with_overrides({"checkpoint.save_training_state": False}))
+        self.update(base)
+        path = base.save_checkpoint()
+        config = self.config().with_overrides({
+            "init.base_checkpoint": str(path), "model.seq_len": 16, "model.rope_base": 50000.0,
+        })
+        with self.assertRaisesRegex(ValueError, "new run name"):
+            self.trainer(config)
+        with self.assertRaisesRegex(ValueError, "attn_heads"):
+            self.trainer(config.with_overrides({"name": "bad", "model.attn_heads": 2}))
+        self.assertFalse((base.output_dir / "bad").exists())
+        trainer = self.trainer(config.with_overrides({"name": "extended"}))
+        self.assert_state_equal(base.model.state_dict(), trainer.model.state_dict())
+        self.assertEqual(trainer.global_step, 0)
+
     def test_resume_migrates_old_data_config_and_preserves_next_update(self):
         trainer = self.trainer()
         self.update(trainer)
         path = trainer.save_checkpoint()
         payload = CheckpointManager.read(path)
         legacy = trainer.config.to_dict()
+        legacy.pop("init")
+        legacy["model"].pop("rope_scaling")
+        payload["trainer_state"]["training_signature"]["model"].pop("rope_scaling")
         legacy["data"] = {"train": legacy.pop("train_dataset")["path"],
                           "validation": legacy.pop("validation_dataset")["path"]}
         payload["config_toml"] = dump_toml(legacy)
