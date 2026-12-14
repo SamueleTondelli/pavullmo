@@ -393,7 +393,7 @@ class BlockAttnResGate(nn.Module):
                 ) * 0.0
                 return sources[0] + zero_touch
             return sources[0]
-        if self.training and _can_activation_checkpoint(sources[0]):
+        if _can_activation_checkpoint(sources[0]):
             return checkpoint(self._forward_impl, *sources, use_reentrant=False)
         return self._forward_impl(*sources)
 
@@ -462,7 +462,7 @@ class MHCSublayer(nn.Module):
         x_streams: torch.Tensor,
         sublayer_fn: Callable[[torch.Tensor], torch.Tensor],
     ) -> torch.Tensor:
-        if self.training and _can_activation_checkpoint(x_streams):
+        if _can_activation_checkpoint(x_streams):
             h_in, h_res, h_post = checkpoint(self._compute_mixing, x_streams, use_reentrant=False)
         else:
             h_in, h_res, h_post = self._compute_mixing(x_streams)

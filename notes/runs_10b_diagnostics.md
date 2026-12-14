@@ -81,3 +81,18 @@ Comparison of the four 300M-class (18-block, `d=768`, GQA 6:3, `qk_norm=true`, `
 - **Answers to open questions:**
   - `final_norm` stayed healthier (`0.50` vs `0.15`), confirming decoupling AdamW LR (`6e-3` vs `1.2e-2`) prevented `final_norm` collapse, though `final_norm` `s_pre` (`1.48`) still sits near EoS.
   - `tokv2`'s high `adamw_precond_sharpness_ratio` (`2.62`) persisted — next lever if we want to damp `block_norm` spikes without hurting Muon is testing `norm_lr_multiplier = 0.5` (`norm_lr = 0.003`) or small WD on `post_*_norm` specifically.
+
+---
+
+## 6. `261213` 2.5B Ablations (`ab01`–`ab03`, `ab05`)
+
+| Run (2.52B tok, 2400 steps, `fw2hq_full_v2`) | `val_end` (Δ vs `ab01`) | `layer_18/rms` | `res_growth` | `block_norm` `w_rms` / `g*w` CV | `final_norm` `w_rms` / `s_pre` p95 | `adamw` EoS peak (med) | `z_loss` final |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `ab01` (`periln_base`, `ones`, `ffn_bias=T`, `z=0`, `nlm=1.0`) | `2.76410` (`0`) | `21.5` | `103.9×` | `1.17` / `0.57` | `0.54` / `4.71` | `6.20` (`2.01`) | `239.2` |
+| **`ab02` (`periln_clean`, `gpt_scaled`, `ffn_bias=F`, `z=1e-4`, `nlm=1.0`)** | **`2.76096` (`-0.00314`)** | **`8.77`** | **`44.6×`** | **`0.74` / `0.15`** | **`0.71` / `2.58`** | **`5.14`** (`2.88`) | **`66.4`** |
+| `ab03` (`periln_clean` + `nlm=0.5`) | `2.76500` (`+0.00090`) | `5.68` | `29.8×` | `0.73` / `0.14` | `0.64` / `3.84` | `8.85` (`4.90`) | `66.6` |
+| `ab05` (`block_attnres_clean`) | *OOM at step 0 eager EoS* | — | — | — | — | — | — |
+
+- **Clear winner: `ab02` (`periln_clean`, `nlm=1.0`).** Beats `ab01` by `-0.00314` nats at 2.5B while cutting `block_norm` `g*w` CV **3.8×** (`0.57 → 0.15`), `layer_18/rms` **2.5×** (`21.5 → 8.77`), early `mean_sublayer_ratio` **4×** (`1.77 → 0.45`), `final_norm` `s_pre` p95 nearly **2×** (`4.71 → 2.58`), `z_loss` **3.6×** (`239 → 66`), and eliminating the FFN-bias AdamW group completely.
+- **Rule out `nlm = 0.5` (`ab03`):** Hurt val loss by `+0.00404` nats vs `ab02` and triggered EoS self-stabilization (`adamw_precond_sharpness_ratio` jumped `2.88 → 4.90`, peak `8.85`). Keep `norm_lr_multiplier = 1.0`.
+- **`ab05` (`block_attnres`) OOM root cause:** Our DDP `use_autograd_grad` fix resolved the `norm.weight marked ready twice` error, but `BlockAttnResGate.forward` only enables activation checkpointing `if self.training`, which is `False` during the eager EoS probe (`self.model.eval()`), blowing past 265 GiB at `batch_size = 128`. Fix: check `torch.is_grad_enabled()` instead of `self.training` in `BlockAttnResGate.forward` (and/or use `batch_size=64, grad_accum_steps=2`).

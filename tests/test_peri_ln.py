@@ -134,6 +134,31 @@ class TestPeriLN(unittest.TestCase):
             # Only embeddings should remain in adamw/group_1 (no FFN biases).
             self.assertEqual(len(opt.parameter_groups["adamw"][1]["params"]), 1)
 
+    def test_block_attnres_eval_with_grad_runs_cleanly(self) -> None:
+        torch.manual_seed(0)
+        cfg = ModelConfig(
+            vocab_size=64,
+            n_blocks=4,
+            embed_dim=32,
+            attn_heads=4,
+            num_kv_heads=2,
+            ffn_dim=64,
+            seq_len=16,
+            initialization="gpt_scaled",
+            qk_norm=True,
+            ffn_bias=False,
+            residual_kind="block_attnres",
+            attnres_blocks=2,
+            split_qkv_projections=True,
+        )
+        model = DecoderTransformer(cfg)
+        model.eval()
+        x = torch.randint(0, cfg.vocab_size, (2, cfg.seq_len))
+        logits = model(x)
+        loss = logits.float().square().mean()
+        grads = torch.autograd.grad(loss, list(model.parameters()), allow_unused=True)
+        self.assertTrue(all(g is not None for g in grads))
+
 
 if __name__ == "__main__":
     unittest.main()
