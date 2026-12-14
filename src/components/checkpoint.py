@@ -139,11 +139,17 @@ def read_base_weights(
 
 
 def matches_training_signature(saved: Any, expected: dict[str, Any]) -> bool:
-    """Checkpoints predating RoPE scaling used the unscaled model defaults."""
-    if isinstance(saved, dict) and isinstance(saved.get("model"), dict):
-        if "rope_scaling" not in saved["model"]:
+    """Backfill newly added default config fields when checking older checkpoints."""
+    if isinstance(saved, dict):
+        if isinstance(saved.get("model"), dict) and "rope_scaling" not in saved["model"]:
             model = {**saved["model"], "rope_scaling": RoPEScalingConfig().to_dict()}
             saved = {**saved, "model": model}
+        if isinstance(saved.get("training"), dict):
+            training = dict(saved["training"])
+            training.setdefault("intra_doc_masking", False)
+            training.setdefault("ignore_pad_tokens", False)
+            if training != saved["training"]:
+                saved = {**saved, "training": training}
     return saved == expected
 
 

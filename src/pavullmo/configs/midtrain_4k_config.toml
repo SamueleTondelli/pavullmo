@@ -1,0 +1,12 @@
+# Partial preset for 4K YaRN mid-training with intra-document masking and
+# PAD/EOS->BOS loss masking.
+# Supply name, init.base_checkpoint, and dataset paths via run config or --override.
+# Note: when using `--config 300m_tuned_config --extends midtrain_4k_config`,
+# pass `training.z_loss_coefficient=1e-4` via --override (300m_tuned_config sets it to 0.0).
+
+extends = ["yarn_4k_config.toml"]
+
+[training]
+intra_doc_masking = true
+ignore_pad_tokens = true
+z_loss_coefficient = 1e-4
