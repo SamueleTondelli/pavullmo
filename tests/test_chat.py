@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 from pathlib import Path
 from types import SimpleNamespace
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -16,7 +17,11 @@ from components.checkpoint import CheckpointManager
 from config import CheckpointConfig, ConfigSFT, ModelConfig
 from model import DecoderTransformer
 from pavullmo import chat
-from src.dataset import tokenize_sft
+
+_SFT_DATASET_DIR = Path(__file__).resolve().parents[1] / "src" / "dataset" / "sft-dataset"
+if str(_SFT_DATASET_DIR) not in sys.path:
+    sys.path.insert(0, str(_SFT_DATASET_DIR))
+import tokenize_sft
 
 
 def _train_tiny_chat_tokenizer(root: Path) -> Path:

@@ -4,13 +4,19 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 
 import sentencepiece as spm
 
 from components import SFTDataset
-from src.dataset import prepare_due_chiacchiere_sft, tokenize_sft
+
+_SFT_DATASET_DIR = Path(__file__).resolve().parents[1] / "src" / "dataset" / "sft-dataset"
+if str(_SFT_DATASET_DIR) not in sys.path:
+    sys.path.insert(0, str(_SFT_DATASET_DIR))
+import prepare_due_chiacchiere_sft
+import tokenize_sft
 
 
 def _train_tiny_sft_tokenizer(root: Path) -> Path:

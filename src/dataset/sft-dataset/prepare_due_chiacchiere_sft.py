@@ -16,13 +16,10 @@ from typing import Any
 
 from tqdm import tqdm
 
-try:
-    from src.dataset import study_sft_dataset
-except ModuleNotFoundError:
-    _dataset_dir = str(Path(__file__).resolve().parent)
-    if _dataset_dir not in sys.path:
-        sys.path.insert(0, _dataset_dir)
-    import study_sft_dataset
+_sft_dir = str(Path(__file__).resolve().parent)
+if _sft_dir not in sys.path:
+    sys.path.insert(0, _sft_dir)
+import study_sft_dataset
 
 
 DEFAULT_INPUT_DIR = Path("~/sft-datasets/due-chiacchiere")

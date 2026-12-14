@@ -6,6 +6,7 @@ import csv
 import io
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -14,7 +15,12 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import sentencepiece as spm
 
-from src.dataset import download_sft_dataset, study_sft_dataset, tokenize_sft
+_SFT_DATASET_DIR = Path(__file__).resolve().parents[1] / "src" / "dataset" / "sft-dataset"
+if str(_SFT_DATASET_DIR) not in sys.path:
+    sys.path.insert(0, str(_SFT_DATASET_DIR))
+import download_sft_dataset
+import study_sft_dataset
+import tokenize_sft
 
 
 def _train_tiny_sft_tokenizer(root: Path) -> Path:
