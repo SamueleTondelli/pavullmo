@@ -1,14 +1,109 @@
 import math
 from collections.abc import Callable
+from typing import Any
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.nn.attention.flex_attention import BlockMask, create_block_mask, flex_attention
 from torch.utils.checkpoint import checkpoint
 
 from config import ModelConfig
 
 CANON_KERNEL_SIZE = 4
+
+_COMPILED_FLEX_ATTENTION: Any | None = None
+_COMPILED_CREATE_BLOCK_MASK: Any | None = None
+
+
+def _run_flex_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    *,
+    block_mask: BlockMask,
+    enable_gqa: bool,
+) -> torch.Tensor:
+    """Call flex_attention directly when tracing, or via a cached compiled kernel eagerly."""
+    if torch.compiler.is_compiling():
+        return flex_attention(query, key, value, block_mask=block_mask, enable_gqa=enable_gqa)
+    global _COMPILED_FLEX_ATTENTION
+    if _COMPILED_FLEX_ATTENTION is None:
+        _COMPILED_FLEX_ATTENTION = torch.compile(flex_attention)
+    return _COMPILED_FLEX_ATTENTION(
+        query, key, value, block_mask=block_mask, enable_gqa=enable_gqa,
+    )
+
+
+def _create_doc_block_mask(
+    doc_ids: torch.Tensor,
+) -> BlockMask:
+    batch_size, seq_len = doc_ids.shape
+
+    def doc_causal_mask(
+        b: torch.Tensor, h: torch.Tensor, q_idx: torch.Tensor, kv_idx: torch.Tensor
+    ) -> torch.Tensor:
+        return (q_idx >= kv_idx) & (doc_ids[b, q_idx] == doc_ids[b, kv_idx])
+
+    return create_block_mask(
+        doc_causal_mask,
+        B=batch_size,
+        H=None,
+        Q_LEN=seq_len,
+        KV_LEN=seq_len,
+        device=doc_ids.device,
+    )
+
+
+def compute_doc_ids_and_positions(
+    input_ids: torch.Tensor,
+    bos_id: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Assign monotonically increasing document IDs and 0-based per-document positions.
+
+    Position 0 always starts document 0; each subsequent BOS token starts a new
+    document and resets its RoPE position to 0.
+    """
+    batch_size, seq_len = input_ids.shape
+    device = input_ids.device
+    is_doc_start = input_ids == bos_id
+    is_doc_start = is_doc_start.clone()
+    is_doc_start[:, 0] = False
+    doc_ids = is_doc_start.to(torch.int32).cumsum(dim=1)
+
+    idx = (
+        torch.arange(seq_len, device=device, dtype=torch.int64)
+        .unsqueeze(0)
+        .expand(batch_size, -1)
+    )
+    start_mask = is_doc_start.clone()
+    start_mask[:, 0] = True
+    doc_starts = torch.where(start_mask, idx, 0).cummax(dim=1).values
+    position_ids = idx - doc_starts
+    return doc_ids, position_ids
+
+
+def build_intra_doc_mask(
+    doc_ids: torch.Tensor,
+    *,
+    use_flex: bool,
+) -> tuple[BlockMask | None, torch.Tensor | None]:
+    """Build either a block-sparse FlexAttention BlockMask (CUDA) or dense boolean SDPA mask."""
+    batch_size, seq_len = doc_ids.shape
+    if use_flex:
+        if torch.compiler.is_compiling():
+            block_mask = _create_doc_block_mask(doc_ids)
+        else:
+            global _COMPILED_CREATE_BLOCK_MASK
+            if _COMPILED_CREATE_BLOCK_MASK is None:
+                _COMPILED_CREATE_BLOCK_MASK = torch.compile(_create_doc_block_mask)
+            block_mask = _COMPILED_CREATE_BLOCK_MASK(doc_ids)
+        return block_mask, None
+
+    positions = torch.arange(seq_len, device=doc_ids.device)
+    causal = positions.unsqueeze(1) >= positions.unsqueeze(0)
+    same_doc = doc_ids.unsqueeze(2) == doc_ids.unsqueeze(1)
+    return None, (same_doc & causal.unsqueeze(0)).unsqueeze(1)
 
 
 class CausalDepthwiseConv(nn.Conv1d):
@@ -166,7 +261,11 @@ class RoPE(nn.Module):
         x2 = x[..., 1::2]
         return torch.stack((-x2, x1), dim=-1).flatten(-2)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        position_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         if x.ndim < 2:
             raise ValueError("RoPE input must have at least two dimensions")
         if x.size(-1) != self.head_dim:
@@ -180,13 +279,20 @@ class RoPE(nn.Module):
                 f"sequence length {sequence_length} exceeds RoPE limit {self.seq_len}"
             )
 
-        # Add leading singleton dimensions so the cache broadcasts over batches
-        # and attention heads. Casting avoids promoting fp16/bf16 activations to fp32.
-        cos = self.rope_cos[:sequence_length].to(dtype=x.dtype)
-        sin = self.rope_sin[:sequence_length].to(dtype=x.dtype)
-        for _ in range(x.ndim - 2):
-            cos = cos.unsqueeze(0)
-            sin = sin.unsqueeze(0)
+        if position_ids is None:
+            # Add leading singleton dimensions so the cache broadcasts over batches
+            # and attention heads. Casting avoids promoting fp16/bf16 activations to fp32.
+            cos = self.rope_cos[:sequence_length].to(dtype=x.dtype)
+            sin = self.rope_sin[:sequence_length].to(dtype=x.dtype)
+            for _ in range(x.ndim - 2):
+                cos = cos.unsqueeze(0)
+                sin = sin.unsqueeze(0)
+        else:
+            cos = self.rope_cos[position_ids].to(dtype=x.dtype)
+            sin = self.rope_sin[position_ids].to(dtype=x.dtype)
+            if x.ndim == 4:
+                cos = cos.unsqueeze(1)
+                sin = sin.unsqueeze(1)
 
         return x * cos + self._rotate_half(x) * sin
 
@@ -223,7 +329,9 @@ class CausalSelfAttention(nn.Module):
         self.cb = CanonAttentionLayer(config) if config.canon_layers else None
 
     def project_qkv(
-        self, x: torch.Tensor,
+        self,
+        x: torch.Tensor,
+        position_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Compute normalized, Canon-B mixed (when enabled), and RoPE-rotated Q, K, V."""
         if self.split_qkv_projections:
@@ -286,28 +394,51 @@ class CausalSelfAttention(nn.Module):
         value = value.view(
             batch_size, sequence_length, self.num_kv_heads, head_dim
         ).transpose(1, 2)
-        query = self.rope(query)
-        key = self.rope(key)
+        query = self.rope(query, position_ids=position_ids)
+        key = self.rope(key, position_ids=position_ids)
         return query, key, value
 
-    def forward(self, x):
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        position_ids: torch.Tensor | None = None,
+        block_mask: BlockMask | None = None,
+        attn_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         batch_size = x.size(0)
-        query, key, value = self.project_qkv(x)
+        query, key, value = self.project_qkv(x, position_ids=position_ids)
 
         if self.training:
             dropout = self.dropout
         else:
             dropout = 0.0
 
-        y = F.scaled_dot_product_attention(
-            query,
-            key,
-            value,
-            attn_mask=None,
-            dropout_p=dropout,
-            is_causal=True,
-            enable_gqa=self.num_kv_heads != self.num_heads,
-        )
+        enable_gqa = self.num_kv_heads != self.num_heads
+        if block_mask is not None:
+            y = _run_flex_attention(
+                query, key, value, block_mask=block_mask, enable_gqa=enable_gqa,
+            )
+        elif attn_mask is not None:
+            y = F.scaled_dot_product_attention(
+                query,
+                key,
+                value,
+                attn_mask=attn_mask,
+                dropout_p=dropout,
+                is_causal=False,
+                enable_gqa=enable_gqa,
+            )
+        else:
+            y = F.scaled_dot_product_attention(
+                query,
+                key,
+                value,
+                attn_mask=None,
+                dropout_p=dropout,
+                is_causal=True,
+                enable_gqa=enable_gqa,
+            )
         y = y.transpose(1, 2).reshape(batch_size, -1, self.embed_dimension)
         return self.c_proj(y)
 
@@ -349,11 +480,20 @@ class TransformerBlock(nn.Module):
             self.ca = CanonLayer(config)
             self.cc = CanonLayer(config)
 
-    def attn_residual(self, x: torch.Tensor) -> torch.Tensor:
+    def attn_residual(
+        self,
+        x: torch.Tensor,
+        *,
+        position_ids: torch.Tensor | None = None,
+        block_mask: BlockMask | None = None,
+        attn_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         x = self.attn_norm(x)
         if self.canon_layers:
             x = self.ca(x)
-        x = self.attn(x)
+        x = self.attn(
+            x, position_ids=position_ids, block_mask=block_mask, attn_mask=attn_mask,
+        )
         return self.attn_dropout(x)
 
     def ffn_residual(self, x: torch.Tensor) -> torch.Tensor:
@@ -363,8 +503,17 @@ class TransformerBlock(nn.Module):
         x = self.ffn(x)
         return self.ffn_dropout(x)
 
-    def forward(self, x):
-        x = x + self.attn_residual(x)
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        position_ids: torch.Tensor | None = None,
+        block_mask: BlockMask | None = None,
+        attn_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        x = x + self.attn_residual(
+            x, position_ids=position_ids, block_mask=block_mask, attn_mask=attn_mask,
+        )
         return x + self.ffn_residual(x)
 
 
@@ -565,11 +714,20 @@ class DecoderTransformer(nn.Module):
             if isinstance(module, (BlockAttnResGate, MHCSublayer)):
                 module.reset_parameters()
 
-    def forward(self, x):
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        position_ids: torch.Tensor | None = None,
+        block_mask: BlockMask | None = None,
+        attn_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         x = self.embeddings(x)
         if self.residual_kind == "standard":
             for layer in self.layers:
-                x = layer(x)
+                x = layer(
+                    x, position_ids=position_ids, block_mask=block_mask, attn_mask=attn_mask,
+                )
         elif self.residual_kind == "block_attnres":
             num_blocks = min(self.config.attnres_blocks, self.n_blocks)
             block_end = {
@@ -581,7 +739,9 @@ class DecoderTransformer(nn.Module):
             for layer_idx, layer in enumerate(self.layers):
                 sources = blocks if partial is None else [*blocks, partial]
                 h_attn = self.attnres_attn_gates[layer_idx](sources)
-                delta_attn = layer.attn_residual(h_attn)
+                delta_attn = layer.attn_residual(
+                    h_attn, position_ids=position_ids, block_mask=block_mask, attn_mask=attn_mask,
+                )
                 partial = delta_attn if partial is None else partial + delta_attn
 
                 h_ffn = self.attnres_ffn_gates[layer_idx]([*blocks, partial])
@@ -600,7 +760,12 @@ class DecoderTransformer(nn.Module):
                 .contiguous()
             )
             for layer_idx, layer in enumerate(self.layers):
-                streams = self.mhc_attn_layers[layer_idx](streams, layer.attn_residual)
+                streams = self.mhc_attn_layers[layer_idx](
+                    streams,
+                    lambda h, _layer=layer: _layer.attn_residual(
+                        h, position_ids=position_ids, block_mask=block_mask, attn_mask=attn_mask,
+                    ),
+                )
                 streams = self.mhc_ffn_layers[layer_idx](streams, layer.ffn_residual)
             x = streams.mean(dim=-2)
         else:

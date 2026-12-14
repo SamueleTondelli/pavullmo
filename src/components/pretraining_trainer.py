@@ -25,6 +25,7 @@ from torch.utils.tensorboard import SummaryWriter
 
 from config import PretrainingConfig, TrainerConfig, configure_logging
 from config.serialization import dump_toml
+from model.model import build_intra_doc_mask, compute_doc_ids_and_positions
 
 from .checkpoint import (
     CheckpointManager, matches_training_signature, optimizer_parameter_names, read_base_weights,
@@ -170,6 +171,15 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
                 "train": _dataset_identity(self.train_loader.dataset),
                 "validation": _dataset_identity(self.validation_loader.dataset),
             }
+            special_ids = (
+                self.train_loader.dataset.metadata.get("tokenizer", {}).get("special_token_ids") or {}
+            )
+            self.bos_id = int(special_ids.get("bos", 1))
+            self.eos_id = int(special_ids.get("eos", 2))
+            self.pad_id = int(special_ids.get("pad", 3))
+            self._has_target_masking = bool(
+                self.config.training.intra_doc_masking or self.config.training.ignore_pad_tokens
+            )
 
             self.optimizer_steps_per_epoch = len(self.train_loader) // self.config.training.grad_accum_steps
             available = self.optimizer_steps_per_epoch * self.config.training.epochs
@@ -217,6 +227,15 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
                 logger.info("PretrainingTrainer config.{}: {}", name,
                             dump_toml({name: value}, compact=True))
         logger.info("Configured PretrainingTrainer '{}' for {} optimizer steps", self.config.name, self.total_steps)
+        if self.config.training.intra_doc_masking or self.config.training.ignore_pad_tokens:
+            logger.info(
+                "Pretraining masking enabled (intra_doc_masking={}, ignore_pad_tokens={}, bos={}, eos={}, pad={})",
+                self.config.training.intra_doc_masking,
+                self.config.training.ignore_pad_tokens,
+                self.bos_id,
+                self.eos_id,
+                self.pad_id,
+            )
 
     def _assert_update_boundary(self) -> None:
         accumulation = self.config.training.grad_accum_steps
@@ -295,15 +314,65 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
         values["diagnostics/embedding_norm"] = self.model.embeddings.weight.detach().norm().item()
         return values
 
+    def _prepare_model_inputs(
+        self, inputs: torch.Tensor, *, training: bool,
+    ) -> torch.Tensor | dict[str, Any]:
+        if not self.config.training.intra_doc_masking:
+            return inputs
+        doc_ids, position_ids = compute_doc_ids_and_positions(inputs, self.bos_id)
+        use_flex = self.device.type == "cuda" and (not training or self.config.model.dropout == 0.0)
+        block_mask, attn_mask = build_intra_doc_mask(doc_ids, use_flex=use_flex)
+        return {
+            "x": inputs,
+            "position_ids": position_ids,
+            "block_mask": block_mask,
+            "attn_mask": attn_mask,
+        }
+
+    def _mask_targets(self, inputs: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        if not self._has_target_masking:
+            return targets
+        ignore = torch.zeros_like(targets, dtype=torch.bool)
+        if self.config.training.intra_doc_masking:
+            # Keep predicting EOS supervised (targets == eos_id), but ignore the
+            # cross-document transition after EOS (inputs == eos_id -> next BOS).
+            ignore = ignore | (inputs == self.eos_id)
+        if self.config.training.ignore_pad_tokens:
+            ignore = ignore | (targets == self.pad_id) | (inputs == self.pad_id)
+        return torch.where(ignore, -100, targets)
+
+    def _objective_components(
+        self, logits: torch.Tensor, targets: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        training = self.config.training
+        flat_logits = logits.flatten(0, 1)
+        flat_targets = targets.flatten()
+        if self._has_target_masking:
+            loss = F.cross_entropy(flat_logits, flat_targets, ignore_index=-100)
+            if training.z_loss_coefficient:
+                active = flat_targets != -100
+                z_loss = (
+                    flat_logits.float().logsumexp(dim=-1).square()
+                    * active.to(dtype=torch.float32)
+                ).sum() / active.sum().clamp_min(1)
+            else:
+                z_loss = loss.new_zeros(())
+        else:
+            loss = F.cross_entropy(flat_logits, flat_targets)
+            z_loss = (
+                flat_logits.float().logsumexp(dim=-1).square().mean()
+                if training.z_loss_coefficient
+                else loss.new_zeros(())
+            )
+        objective = loss + training.z_loss_coefficient * z_loss
+        return loss, z_loss, objective
+
     def compute_loss(
         self, logits: torch.Tensor, *, targets: torch.Tensor, metrics: dict[str, torch.Tensor],
     ) -> torch.Tensor:
         """Pretraining objective, scaled for this trainer's accumulation group."""
         training = self.config.training
-        loss = F.cross_entropy(logits.flatten(0, 1), targets.flatten())
-        z_loss = (logits.float().logsumexp(dim=-1).square().mean()
-                  if training.z_loss_coefficient else loss.new_zeros(()))
-        objective = loss + training.z_loss_coefficient * z_loss
+        loss, z_loss, objective = self._objective_components(logits, targets)
         detached_objective = objective.detach()
         metrics["loss"] = loss.detach()
         metrics["objective"] = detached_objective
@@ -363,18 +432,13 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
                 accum_grads = [torch.zeros_like(parameter) for parameter in trainable_params]
                 for inputs, targets in stashed_batches:
                     inputs_dev = inputs.to(self.device, non_blocking=True)
-                    targets_dev = targets.to(self.device, non_blocking=True)
+                    targets_dev = self._mask_targets(inputs_dev, targets.to(self.device, non_blocking=True))
+                    model_in = self._prepare_model_inputs(inputs_dev, training=False)
                     with torch.autocast(
                         self.device.type, dtype=torch.bfloat16, enabled=self.device.type == "cuda",
                     ):
-                        logits = self.model(inputs_dev)
-                        loss = F.cross_entropy(logits.flatten(0, 1), targets_dev.flatten())
-                        z_loss = (
-                            logits.float().logsumexp(dim=-1).square().mean()
-                            if training.z_loss_coefficient
-                            else loss.new_zeros(())
-                        )
-                        objective = loss + training.z_loss_coefficient * z_loss
+                        logits = self.model(**model_in) if isinstance(model_in, Mapping) else self.model(model_in)
+                        _, _, objective = self._objective_components(logits, targets_dev)
                     loss_sum_t = loss_sum_t + objective.detach().to(dtype=torch.float64)
                     grads_mb = torch.autograd.grad(
                         objective / grad_accum, trainable_params, allow_unused=True,
@@ -397,18 +461,13 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
             with ddp_no_sync:
                 for inputs, targets in stashed_batches:
                     inputs_dev = inputs.to(self.device, non_blocking=True)
-                    targets_dev = targets.to(self.device, non_blocking=True)
+                    targets_dev = self._mask_targets(inputs_dev, targets.to(self.device, non_blocking=True))
+                    model_in = self._prepare_model_inputs(inputs_dev, training=False)
                     with torch.autocast(
                         self.device.type, dtype=torch.bfloat16, enabled=self.device.type == "cuda",
                     ):
-                        logits = self.model(inputs_dev)
-                        loss = F.cross_entropy(logits.flatten(0, 1), targets_dev.flatten())
-                        z_loss = (
-                            logits.float().logsumexp(dim=-1).square().mean()
-                            if training.z_loss_coefficient
-                            else loss.new_zeros(())
-                        )
-                        objective = loss + training.z_loss_coefficient * z_loss
+                        logits = self.model(**model_in) if isinstance(model_in, Mapping) else self.model(model_in)
+                        _, _, objective = self._objective_components(logits, targets_dev)
                     loss_sum_t = loss_sum_t + objective.detach().to(dtype=torch.float64)
                     (objective / grad_accum).backward()
             if self.distributed.enabled:
@@ -465,10 +524,12 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
                     else:
                         stashed_batches.append((inputs.detach().cpu(), targets.detach().cpu()))
                 loss_metrics: dict[str, torch.Tensor] = {}
+                model_in = self._prepare_model_inputs(inputs, training=True)
+                masked_targets = self._mask_targets(inputs, targets)
                 with nvtx_range("forward_backward", enabled=self._nvtx):
                     self.forward_backward(
-                        inputs, self.compute_loss,
-                        loss_kwargs={"targets": targets, "metrics": loss_metrics},
+                        model_in, self.compute_loss,
+                        loss_kwargs={"targets": masked_targets, "metrics": loss_metrics},
                         sync_gradients=microbatch == training.grad_accum_steps - 1,
                     )
                 loss_tensors.append(loss_metrics["loss"])
@@ -720,14 +781,24 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
                 iterator = self._iterator(self.validation_loader)
                 for inputs, targets in islice(iterator, rank_steps):
                     inputs = inputs.to(self.device, non_blocking=True)
-                    targets = targets.to(self.device, non_blocking=True)
+                    targets = self._mask_targets(inputs, targets.to(self.device, non_blocking=True))
+                    model_in = self._prepare_model_inputs(inputs, training=False)
                     # Eager evaluation handles the partial final batch without a
                     # second compiled graph or disturbing training CUDA graphs.
                     with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.device.type == "cuda"):
-                        logits = self.model(inputs)
-                        loss = F.cross_entropy(logits.flatten(0, 1), targets.flatten(), reduction="sum")
+                        logits = self.model(**model_in) if isinstance(model_in, Mapping) else self.model(model_in)
+                        loss = F.cross_entropy(
+                            logits.flatten(0, 1),
+                            targets.flatten(),
+                            ignore_index=-100 if self._has_target_masking else -100,
+                            reduction="sum",
+                        )
                     loss_sum += loss.item()
-                    tokens += targets.numel()
+                    tokens += (
+                        int((targets != -100).sum().item())
+                        if self._has_target_masking
+                        else targets.numel()
+                    )
         finally:
             self.model.train(was_training)
         if self.distributed.enabled:

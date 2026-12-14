@@ -126,6 +126,8 @@ class TrainingConfig(Config):
     max_steps: int = Field(default=0, ge=0, description="Zero means no step cap.")
     max_grad_norm: float = Field(default=1.0, gt=0)
     z_loss_coefficient: float = Field(default=0.0, ge=0)
+    intra_doc_masking: bool = False
+    ignore_pad_tokens: bool = False
     seed: int = Field(default=42, ge=0)
 
 
