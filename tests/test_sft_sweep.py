@@ -58,16 +58,18 @@ class SFTSweepTests(unittest.TestCase):
         base_4k = ConfigSFT.load(CONFIG_4K, overrides={"name": "base_4k_check"})
         self.assertTrue(base_4k.sft.allow_context_change)
         self.assertEqual(base_4k.runtime.dataset_dir, "artifacts/datasets/sft_mix_4096")
+        self.assertEqual(base_4k.training.batch_size, 8)
+        self.assertEqual(base_4k.training.grad_accum_steps, 2)
 
         profiles = [
-            ("0", "adamw_lr3e5_bs64", "adamw", "3e-5", "3e-6", "8", "1", "0.01", "0.0", "cosine"),
-            ("1", "adamw_lr6e5_bs64", "adamw", "6e-5", "6e-6", "8", "1", "0.01", "0.0", "cosine"),
-            ("2", "adamw_lr1e4_bs64", "adamw", "1e-4", "1e-5", "8", "1", "0.01", "0.0", "cosine"),
-            ("3", "adamw_lr2e4_bs64", "adamw", "2e-4", "2e-5", "8", "1", "0.01", "0.0", "cosine"),
-            ("4", "adamw_lr1e4_bs128", "adamw", "1e-4", "1e-5", "8", "2", "0.01", "0.0", "cosine"),
-            ("5", "adamw_lr1e4_wd05_do05", "adamw", "1e-4", "1e-5", "8", "1", "0.05", "0.05", "cosine"),
-            ("6", "muon_lr8e5_bs64", "muon_adamw", "8e-5", "8e-6", "8", "1", "0.01", "0.0", "cosine"),
-            ("7", "muon_lr2e4_bs64", "muon_adamw", "2e-4", "2e-5", "8", "1", "0.01", "0.0", "cosine"),
+            ("0", "adamw_lr3e5_bs64", "adamw", "3e-5", "3e-6", "8", "2", "0.01", "0.0", "cosine"),
+            ("1", "adamw_lr6e5_bs64", "adamw", "6e-5", "6e-6", "8", "2", "0.01", "0.0", "cosine"),
+            ("2", "adamw_lr1e4_bs64", "adamw", "1e-4", "1e-5", "8", "2", "0.01", "0.0", "cosine"),
+            ("3", "adamw_lr2e4_bs64", "adamw", "2e-4", "2e-5", "8", "2", "0.01", "0.0", "cosine"),
+            ("4", "adamw_lr1e4_bs128", "adamw", "1e-4", "1e-5", "8", "4", "0.01", "0.0", "cosine"),
+            ("5", "adamw_lr1e4_wd05_do05", "adamw", "1e-4", "1e-5", "8", "2", "0.05", "0.05", "cosine"),
+            ("6", "muon_lr8e5_bs64", "muon_adamw", "8e-5", "8e-6", "8", "2", "0.01", "0.0", "cosine"),
+            ("7", "muon_lr2e4_bs64", "muon_adamw", "2e-4", "2e-5", "8", "2", "0.01", "0.0", "cosine"),
         ]
         for idx, label, opt, lr, min_lr, bs, ga, wd, do, sched in profiles:
             overrides = parse_overrides(
@@ -110,6 +112,18 @@ class SFTSweepTests(unittest.TestCase):
             plan_even = sft_sweep_helper.compute_sweep_plan(
                 ds_dir, world_size=8, batch_size=8, grad_accum=1, epochs=1
             )
+            plan_4gpu = sft_sweep_helper.compute_sweep_plan(
+                ds_dir, world_size=4, batch_size=8, grad_accum=2, epochs=1
+            )
+            for field in (
+                "global_batch",
+                "steps_per_epoch",
+                "total_steps",
+                "midpoint_step",
+                "warmup_steps",
+                "eval_interval",
+            ):
+                self.assertEqual(getattr(plan_4gpu, field), getattr(plan_even, field))
             self.assertEqual(plan_even.total_steps, 100)
             self.assertEqual(plan_even.midpoint_step, 50)
             self.assertGreaterEqual(2 * plan_even.midpoint_step, plan_even.total_steps)
@@ -243,6 +257,11 @@ class SFTSweepTests(unittest.TestCase):
         )
         self.assertEqual(syntax.returncode, 0, syntax.stderr)
 
+        script_text = SWEEP_SCRIPT.read_text(encoding="utf-8")
+        self.assertIn("#SBATCH --gres=gpu:b300:4", script_text)
+        self.assertIn("#SBATCH --cpus-per-task=32", script_text)
+        self.assertNotIn("--mem=858000", script_text)
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             ds_dir = root / "tok_ds"
@@ -270,11 +289,40 @@ class SFTSweepTests(unittest.TestCase):
             )
             self.assertEqual(full_proc.returncode, 0, full_proc.stderr)
             self.assertEqual(full_proc.stdout.count("DRY_RUN cmd:"), 8)
+            self.assertIn("--nproc_per_node=4", full_proc.stdout)
+            self.assertIn("training.grad_accum_steps=2", full_proc.stdout)
+            self.assertIn("training.grad_accum_steps=4", full_proc.stdout)
             self.assertIn("test_sweep_0_adamw_lr3e5_bs64", full_proc.stdout)
             self.assertIn("test_sweep_7_muon_lr2e4_bs64", full_proc.stdout)
             self.assertIn("sft.allow_context_change=true", full_proc.stdout)
             self.assertIn("checkpoint.interval_steps=400", full_proc.stdout)
             self.assertIn("checkpoint.interval_steps=200", full_proc.stdout)
+
+            proc_8gpu = subprocess.run(
+                ["bash", str(SWEEP_SCRIPT)],
+                cwd=ROOT,
+                env={**base_env, "NPROC_PER_NODE": "8"},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_8gpu.returncode, 0, proc_8gpu.stderr)
+            self.assertIn("--nproc_per_node=8", proc_8gpu.stdout)
+            self.assertIn("training.grad_accum_steps=1", proc_8gpu.stdout)
+            self.assertIn("training.grad_accum_steps=2", proc_8gpu.stdout)
+            self.assertIn("checkpoint.interval_steps=400", proc_8gpu.stdout)
+            self.assertIn("checkpoint.interval_steps=200", proc_8gpu.stdout)
+
+            proc_bad_gpus = subprocess.run(
+                ["bash", str(SWEEP_SCRIPT)],
+                cwd=ROOT,
+                env={**base_env, "NPROC_PER_NODE": "3"},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc_bad_gpus.returncode, 0)
+            self.assertIn("not divisible", proc_bad_gpus.stderr)
 
             array_proc = subprocess.run(
                 ["bash", str(SWEEP_SCRIPT)],

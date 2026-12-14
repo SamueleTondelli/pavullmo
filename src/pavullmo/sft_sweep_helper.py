@@ -42,9 +42,9 @@ class SweepPlan:
 def compute_sweep_plan(
     dataset_dir: Path,
     *,
-    world_size: int = 8,
+    world_size: int = 4,
     batch_size: int = 8,
-    grad_accum: int = 1,
+    grad_accum: int = 2,
     epochs: int = 1,
     max_steps: int = 0,
     checkpoint_target_tokens: int = 0,
@@ -304,9 +304,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Compute step horizon, warmup, eval cadence, and midpoint checkpoint from train/metadata.json",
     )
     plan_p.add_argument("--dataset-dir", type=Path, required=True)
-    plan_p.add_argument("--world-size", type=int, default=8)
+    plan_p.add_argument("--world-size", type=int, default=4)
     plan_p.add_argument("--batch-size", type=int, default=8)
-    plan_p.add_argument("--grad-accum", type=int, default=1)
+    plan_p.add_argument("--grad-accum", type=int, default=2)
     plan_p.add_argument("--epochs", type=int, default=1)
     plan_p.add_argument("--max-steps", type=int, default=0)
     plan_p.add_argument("--checkpoint-target-tokens", type=int, default=0)

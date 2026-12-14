@@ -1,11 +1,11 @@
-# Partial preset for 4K YaRN SFT on Curiosity v2 (8x B300 DDP) with the mixed SFT dataset.
+# Partial preset for 4K YaRN SFT on Curiosity v2 (4x B300 DDP default, global BS 64) with the mixed SFT dataset.
 # Supply name, sft.base_checkpoint, and any sweep overrides via --override.
 
 extends = ["curiosity_300m_sft_config.toml", "yarn_4k_config.toml"]
 
 [training]
 batch_size = 8
-grad_accum_steps = 1
+grad_accum_steps = 2
 epochs = 1
 max_steps = 0
 max_grad_norm = 1.0
