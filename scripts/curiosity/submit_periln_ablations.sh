@@ -11,6 +11,7 @@
 #   ab03  periln_clean_nlm0.5          + norm_lr_multiplier=0.5 (norm_lr=0.003)
 #   ab04  periln_clean_mlr3x_mwd0.075  Tier-2 probe: muon.lr_multiplier=3.0 (muon_lr=0.018), mwd=0.075, nlm=0.5
 #   ab05  block_attnres_clean          residual_kind=block_attnres (attnres_blocks=6), ffn_bias=false, z_loss=1e-4
+#   ab06  attnres_periln_clean         ab02 + block_attnres (peri_ln=true, gpt_scaled, ffn_bias=false, z_loss=1e-4)
 #
 # Usage:
 #   # Preview all 5 ablations (chained sequentially to avoid CSV races):
@@ -109,6 +110,7 @@ ABLATIONS=(
     "ab03|periln_clean_alr6e-3_mlr2x_nlm0.5|model.residual_kind=standard;model.peri_ln=true;model.peri_ln_init=gpt_scaled;model.ffn_bias=false;optimizer.lr=0.006;optimizer.norm_lr_multiplier=0.5;optimizer.muon.lr_multiplier=2.0;optimizer.muon.weight_decay=0.05;training.z_loss_coefficient=0.0001"
     "ab04|periln_clean_alr6e-3_mlr3x_mwd0.075|model.residual_kind=standard;model.peri_ln=true;model.peri_ln_init=gpt_scaled;model.ffn_bias=false;optimizer.lr=0.006;optimizer.norm_lr_multiplier=1.0;optimizer.muon.lr_multiplier=3.0;optimizer.muon.weight_decay=0.075;training.z_loss_coefficient=0.0001"
     "ab05|attnres_clean_alr6e-3_mlr2x|model.residual_kind=block_attnres;model.attnres_blocks=6;model.peri_ln=false;model.ffn_bias=false;optimizer.lr=0.006;optimizer.norm_lr_multiplier=1.0;optimizer.muon.lr_multiplier=2.0;optimizer.muon.weight_decay=0.05;training.z_loss_coefficient=0.0001"
+    "ab06|attnres_periln_clean_alr6e-3_mlr2x|model.residual_kind=block_attnres;model.attnres_blocks=6;model.peri_ln=true;model.peri_ln_init=gpt_scaled;model.ffn_bias=false;optimizer.lr=0.006;optimizer.norm_lr_multiplier=1.0;optimizer.muon.lr_multiplier=2.0;optimizer.muon.weight_decay=0.05;training.z_loss_coefficient=0.0001"
 )
 
 echo "=== Dated (${DATE_TAG}) 300M Tokenizer-v2 Ablation Plan ==="
