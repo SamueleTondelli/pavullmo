@@ -9,6 +9,7 @@ import json
 import os
 import socket
 import struct
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -23,7 +24,11 @@ from components import SFTCollator, SFTDataset, SFTTrainer
 from config import ConfigSFT, SFTConfig, SFTEvaluationConfig
 from model import DecoderTransformer
 from pavullmo import sft_trainer
-from src.dataset import tokenize_sft
+
+_SFT_DATASET_DIR = Path(__file__).resolve().parents[1] / "src" / "dataset" / "sft-dataset"
+if str(_SFT_DATASET_DIR) not in sys.path:
+    sys.path.insert(0, str(_SFT_DATASET_DIR))
+import tokenize_sft
 
 
 ROOT = Path(__file__).resolve().parents[1]

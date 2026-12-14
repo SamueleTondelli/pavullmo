@@ -82,7 +82,7 @@ def build_chat_prompt_ids(
     *,
     system_prompt: str | None = None,
 ) -> list[int]:
-    """Format conversation history into token IDs matching src/dataset/tokenize_sft.py."""
+    """Format conversation history into token IDs matching src/dataset/sft-dataset/tokenize_sft.py."""
     token_ids = [special_ids["bos"]]
     if system_prompt and system_prompt.strip():
         sys_ids = tokenizer.encode(f"\n{system_prompt.strip()}\n", out_type=int)

@@ -21,7 +21,7 @@ SPLITS = ("train", "validation", "test")
 DEFAULT_SHARD_TOKENS = 50_000_000
 UINT16_MAX = 65_535
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_SPLITS_DIR = PROJECT_ROOT / "src" / "post-training" / "dataset" / "splits"
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "artifacts" / "datasets" / "tokenized"
 

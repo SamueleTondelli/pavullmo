@@ -21,7 +21,7 @@ from typing import Any
 
 os.environ.setdefault(
     "MPLCONFIGDIR",
-    str(Path(__file__).resolve().parents[2] / "artifacts" / "cache" / "matplotlib"),
+    str(Path(__file__).resolve().parents[3] / "artifacts" / "cache" / "matplotlib"),
 )
 import matplotlib
 
@@ -32,7 +32,7 @@ import sentencepiece as spm
 from tqdm import tqdm
 
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_TOKENIZER = PROJECT_ROOT / "artifacts" / "tokenizers" / "16k" / "tokenizer.model"
 DEFAULT_OUTPUT_ROOT = PROJECT_ROOT / "artifacts" / "exploration" / "sft_study"
 DEFAULT_CONTEXT_LENGTHS = (512, 1024, 2048, 4096)
@@ -44,7 +44,9 @@ IGNORED_DATA_FILENAMES = frozenset(
     {
         "metadata.json",
         "download_inspection.json",
+        "filter_download_summary.json",
         ".download_state.json",
+        ".filtered_download_state.json",
     }
 )
 ROLE_ALIASES = {
