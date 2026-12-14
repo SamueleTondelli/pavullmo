@@ -126,15 +126,25 @@ def _evaluate_row(row: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
         if reasoning_str.casefold() != "off":
             return {"status": "rejected", "reason": "excluded_reasoning_on"}
 
-    messages, _ = study_sft_dataset.normalize_messages(row.get(cfg["messages_col"]))
+    messages, norm_err = study_sft_dataset.normalize_messages(row.get(cfg["messages_col"]))
     if messages is None:
-        return {"status": "rejected", "reason": "invalid_structure"}
+        return {"status": "rejected", "reason": "invalid_structure", "detail": norm_err or "normalize_failed"}
 
+    empty_sys_stripped = False
     control_sys_stripped = False
     if messages and messages[0]["role"] == "system":
-        if sft_content_filters.is_nemotron_control_system_prompt(messages[0]["content"]):
+        raw_sys = messages[0]["content"]
+        if not raw_sys.strip():
             messages = messages[1:]
-            control_sys_stripped = True
+            empty_sys_stripped = True
+        else:
+            cleaned_sys, modified = sft_content_filters.clean_nemotron_system_prompt(raw_sys)
+            if modified:
+                control_sys_stripped = True
+                if not cleaned_sys:
+                    messages = messages[1:]
+                else:
+                    messages = [{"role": "system", "content": cleaned_sys}, *messages[1:]]
 
     think_stripped = False
     processed_messages: list[dict[str, str]] = []
@@ -157,9 +167,14 @@ def _evaluate_row(row: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
             content = cleaned
         processed_messages.append({"role": role, "content": content.strip()})
 
-    _, is_valid_sft = study_sft_dataset._audit_structure(processed_messages)
+    struct_errors, is_valid_sft = study_sft_dataset._audit_structure(processed_messages)
     if not is_valid_sft:
-        return {"status": "rejected", "reason": "invalid_structure"}
+        return {
+            "status": "rejected",
+            "reason": "invalid_structure",
+            "detail": ",".join(struct_errors) or "audit_failed",
+            "preview": _preview_messages(processed_messages),
+        }
 
     if not cfg["keep_special_tag_collisions"]:
         if any(study_sft_dataset.RESERVED_TAG_RE.search(m["content"]) for m in processed_messages):
@@ -218,6 +233,7 @@ def _evaluate_row(row: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
         "content_hash": content_hash,
         "prompt_hash": prompt_hash,
         "messages": processed_messages,
+        "empty_sys_stripped": empty_sys_stripped,
         "control_sys_stripped": control_sys_stripped,
         "think_stripped": think_stripped,
         "category": cat_str,
@@ -306,6 +322,7 @@ def filter_nemotron_sft(
 
     counts: Counter[str] = Counter()
     excluded_categories: Counter[str] = Counter()
+    invalid_structure_breakdown: Counter[str] = Counter()
     kept_generators: Counter[str] = Counter()
     kept_reasoning: Counter[str] = Counter()
     rule_hits: Counter[str] = Counter()
@@ -332,6 +349,8 @@ def filter_nemotron_sft(
                 counts[reason] += 1
                 if reason == "excluded_by_category" and res.get("detail"):
                     excluded_categories[res["detail"]] += 1
+                elif reason == "invalid_structure" and res.get("detail"):
+                    invalid_structure_breakdown[res["detail"]] += 1
                 for r in res.get("content_reasons", ()):
                     rule_hits[r] += 1
                 if audit_samples_per_reason > 0 and "preview" in res:
@@ -339,6 +358,7 @@ def filter_nemotron_sft(
                     if len(bucket) < audit_samples_per_reason:
                         bucket.append(
                             {
+                                "detail": res.get("detail"),
                                 "code_score": res.get("code_score"),
                                 "math_score": res.get("math_score"),
                                 "stem_score": res.get("stem_score"),
@@ -360,6 +380,8 @@ def filter_nemotron_sft(
             if prompt_hash is not None:
                 seen_prompt_hashes.add(prompt_hash)
 
+            if res["empty_sys_stripped"]:
+                counts["empty_system_prompts_stripped"] += 1
             if res["control_sys_stripped"]:
                 counts["nemotron_control_system_prompts_stripped"] += 1
             if res["think_stripped"]:
@@ -471,9 +493,17 @@ def filter_nemotron_sft(
             ("test", test_fraction),
         ):
             if frac > 0.0 and split_stats[split_name]["examples"] == 0:
+                _atomic_write_json(
+                    resolved_output / "audit_samples.json",
+                    {
+                        "rejected_samples": audit_rejected,
+                        "borderline_kept_samples": audit_borderline,
+                    },
+                )
                 raise ValueError(
                     f"Split {split_name!r} received 0 examples (fraction={frac}); "
-                    "check input size or split fractions"
+                    f"counts={dict(sorted(counts.items()))}; "
+                    f"invalid_structure_breakdown={dict(invalid_structure_breakdown.most_common(10))}"
                 )
 
         for handle in handles.values():
@@ -528,6 +558,7 @@ def filter_nemotron_sft(
         "actual_system_drop_fraction": actual_drop_rate,
         "counts": dict(sorted(counts.items())),
         "excluded_by_category_top": dict(excluded_categories.most_common(20)),
+        "invalid_structure_breakdown": dict(invalid_structure_breakdown.most_common(20)),
         "kept_by_reasoning": dict(kept_reasoning),
         "kept_by_generator_top": dict(kept_generators.most_common(20)),
         "content_rule_hits": dict(rule_hits.most_common(40)),

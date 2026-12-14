@@ -296,11 +296,28 @@ class ContentFilterUnitTests(unittest.TestCase):
             sft_content_filters.is_nemotron_control_system_prompt("Sei un assistente italiano utile.")
         )
 
+        cleaned_sys, mod_empty = sft_content_filters.clean_nemotron_system_prompt("")
+        self.assertEqual((cleaned_sys, mod_empty), ("", True))
+        cleaned_sys2, mod_dir = sft_content_filters.clean_nemotron_system_prompt(
+            "/no_think\nSei un assistente utile."
+        )
+        self.assertEqual((cleaned_sys2, mod_dir), ("Sei un assistente utile.", True))
+        cleaned_sys3, mod_keep = sft_content_filters.clean_nemotron_system_prompt(
+            "Sei un assistente italiano utile."
+        )
+        self.assertEqual((cleaned_sys3, mod_keep), ("Sei un assistente italiano utile.", False))
+
         cleaned, err = sft_content_filters.strip_think_blocks(
             "<think>\nRagionamento interno passo passo.\n</think>\n\nEcco la risposta finale."
         )
         self.assertIsNone(err)
         self.assertEqual(cleaned, "Ecco la risposta finale.")
+
+        cleaned_implicit, err_implicit = sft_content_filters.strip_think_blocks(
+            "Ragionamento implicito iniziale.\n</think>\n\nRisposta finale."
+        )
+        self.assertIsNone(err_implicit)
+        self.assertEqual(cleaned_implicit, "Risposta finale.")
 
         _, err_unclosed = sft_content_filters.strip_think_blocks("<think>Testo troncato senza chiusura")
         self.assertEqual(err_unclosed, "unclosed_think")
@@ -477,6 +494,22 @@ class DromedarioAndNemotronFilterTests(unittest.TestCase):
                     "messages_transl": None,
                 }
             )
+            # Generic domain="General" with empty leading system prompt -> kept (empty system stripped)
+            rows.append(
+                {
+                    "source": "tulu_mix",
+                    "task": "General Chat",
+                    "domain": "General",
+                    "lang_orig": "it",
+                    "flags": [],
+                    "messages_orig": _conv(
+                        "Dimmi un proverbio italiano famoso.",
+                        "Chi dorme non piglia pesci.",
+                        system="",
+                    ),
+                    "messages_transl": None,
+                }
+            )
             # Generic domain="General" but content is Python code -> caught by content fallback!
             rows.append(
                 {
@@ -504,7 +537,8 @@ class DromedarioAndNemotronFilterTests(unittest.TestCase):
                 workers=2,
                 batch_size=32,
             )
-            self.assertEqual(meta["counts"]["kept"], 120)
+            self.assertEqual(meta["counts"]["kept"], 121)
+            self.assertEqual(meta["counts"]["empty_system_prompts_stripped"], 1)
             self.assertEqual(meta["counts"]["duplicates_removed"], 1)
             self.assertEqual(meta["counts"]["dropped_flagged"], 1)
             self.assertEqual(meta["counts"]["missing_italian_messages"], 1)
@@ -512,7 +546,7 @@ class DromedarioAndNemotronFilterTests(unittest.TestCase):
             self.assertEqual(meta["counts"]["excluded_by_task"], 1)
             self.assertEqual(meta["counts"]["excluded_by_domain"], 1)
             self.assertEqual(meta["counts"]["excluded_by_content_code"], 1)
-            self.assertEqual(meta["used_message_columns"]["messages_orig"], 60)
+            self.assertEqual(meta["used_message_columns"]["messages_orig"], 61)
             self.assertEqual(meta["used_message_columns"]["messages_transl"], 60)
             self.assertTrue((out_dir / "audit_samples.json").is_file())
 
@@ -530,7 +564,7 @@ class DromedarioAndNemotronFilterTests(unittest.TestCase):
                 ]
             )
             tok_meta = json.loads((tok_out / "metadata.json").read_text(encoding="utf-8"))
-            self.assertEqual(sum(s["examples"] for s in tok_meta["splits"].values()), 120)
+            self.assertEqual(sum(s["examples"] for s in tok_meta["splits"].values()), 121)
 
     def test_filter_nemotron_sft_end_to_end_and_tokenize(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -576,6 +610,19 @@ class DromedarioAndNemotronFilterTests(unittest.TestCase):
                         "Spiegami brevemente una curiosita culturale italiana numero 0 sulla musica.",
                         "Una risposta diversa ma sullo stesso identico prompt lungo!",
                         system="detailed thinking off",
+                    ),
+                }
+            )
+            # Empty leading system prompt (common in Nemotron multilingual_it) + implicit-open </think> -> kept!
+            rows.append(
+                {
+                    "category": "multilingual_it",
+                    "reasoning": "on",
+                    "generator": "DeepSeek-R1",
+                    "messages": _conv(
+                        "Parlami brevemente del Rinascimento italiano.",
+                        "Ragionamento implicito prima della chiusura.\n</think>\n\nIl Rinascimento italiano fu un periodo di grande fioritura culturale.",
+                        system="",
                     ),
                 }
             )
@@ -666,9 +713,10 @@ class DromedarioAndNemotronFilterTests(unittest.TestCase):
                 workers=2,
                 batch_size=32,
             )
-            self.assertEqual(meta_strip["counts"]["kept"], 122)
+            self.assertEqual(meta_strip["counts"]["kept"], 123)
+            self.assertEqual(meta_strip["counts"]["empty_system_prompts_stripped"], 1)
             self.assertEqual(meta_strip["counts"]["nemotron_control_system_prompts_stripped"], 60)
-            self.assertEqual(meta_strip["counts"]["think_blocks_stripped"], 60)
+            self.assertEqual(meta_strip["counts"]["think_blocks_stripped"], 61)
             self.assertEqual(meta_strip["counts"]["prompt_duplicates_removed"], 1)
             self.assertEqual(meta_strip["counts"]["unclosed_think"], 1)
             self.assertEqual(meta_strip["counts"]["empty_after_think_strip"], 1)
@@ -676,7 +724,7 @@ class DromedarioAndNemotronFilterTests(unittest.TestCase):
             self.assertEqual(meta_strip["counts"]["excluded_by_content_math"], 1)
             self.assertEqual(meta_strip["counts"]["excluded_by_content_stem_calc"], 1)
             self.assertEqual(meta_strip["counts"]["excluded_by_content_non_italian"], 1)
-            # Verify control system prompts were stripped before system_prompt_dropped accounting
+            # Verify control/empty system prompts were stripped before system_prompt_dropped accounting
             self.assertEqual(meta_strip["counts"]["rows_with_system_prompt"], 60)
 
             # Check audit_samples.json exists and contains rejected categories
@@ -694,7 +742,7 @@ class DromedarioAndNemotronFilterTests(unittest.TestCase):
                 test_fraction=0.1,
                 workers=1,
             )
-            self.assertEqual(meta_off["counts"]["excluded_reasoning_on"], 62)
+            self.assertEqual(meta_off["counts"]["excluded_reasoning_on"], 63)
             self.assertEqual(meta_off["counts"]["kept"], 63)
 
             # End-to-end tokenization via tokenize_sft.main
@@ -712,7 +760,37 @@ class DromedarioAndNemotronFilterTests(unittest.TestCase):
                 ]
             )
             tok_meta = json.loads((tok_out / "metadata.json").read_text(encoding="utf-8"))
-            self.assertEqual(sum(s["examples"] for s in tok_meta["splits"].values()), 122)
+            self.assertEqual(sum(s["examples"] for s in tok_meta["splits"].values()), 123)
+
+    def test_empty_split_error_includes_counts_and_writes_audit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw_dir = root / "bad_raw"
+            raw_dir.mkdir()
+            pq.write_table(
+                pa.Table.from_pylist(
+                    [
+                        {
+                            "category": "multilingual_it",
+                            "reasoning": "off",
+                            "generator": "Qwen",
+                            "messages": [{"role": "user", "content": "Solo user"}],
+                        }
+                    ]
+                ),
+                raw_dir / "bad.parquet",
+            )
+            out_dir = root / "bad_out"
+            with self.assertRaises(ValueError) as ctx:
+                filter_nemotron_sft.filter_nemotron_sft(
+                    input_path=raw_dir,
+                    output_dir=out_dir,
+                    workers=1,
+                )
+            msg = str(ctx.exception)
+            self.assertIn("invalid_structure", msg)
+            self.assertIn("invalid_structure_breakdown", msg)
+            self.assertTrue((out_dir / "audit_samples.json").is_file())
 
 
 if __name__ == "__main__":

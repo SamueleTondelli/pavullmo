@@ -250,13 +250,23 @@ def _evaluate_row(row: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
     if domain_str and any(pat.search(domain_str) for pat in cfg["domain_res"]):
         return {"status": "rejected", "reason": "excluded_by_domain", "detail": domain_str}
 
-    messages, _ = study_sft_dataset.normalize_messages(raw_messages)
+    messages, norm_err = study_sft_dataset.normalize_messages(raw_messages)
     if messages is None:
-        return {"status": "rejected", "reason": "invalid_structure"}
+        return {"status": "rejected", "reason": "invalid_structure", "detail": norm_err or "normalize_failed"}
 
-    _, is_valid_sft = study_sft_dataset._audit_structure(messages)
+    empty_sys_stripped = False
+    if messages and messages[0]["role"] == "system" and not messages[0]["content"].strip():
+        messages = messages[1:]
+        empty_sys_stripped = True
+
+    struct_errors, is_valid_sft = study_sft_dataset._audit_structure(messages)
     if not is_valid_sft:
-        return {"status": "rejected", "reason": "invalid_structure"}
+        return {
+            "status": "rejected",
+            "reason": "invalid_structure",
+            "detail": ",".join(struct_errors) or "audit_failed",
+            "preview": _preview_messages(messages),
+        }
 
     if not cfg["keep_special_tag_collisions"]:
         if any(study_sft_dataset.RESERVED_TAG_RE.search(m["content"]) for m in messages):
@@ -306,6 +316,7 @@ def _evaluate_row(row: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
         "status": "ok",
         "content_hash": content_hash,
         "messages": cleaned_messages,
+        "empty_sys_stripped": empty_sys_stripped,
         "used_col": used_col,
         "source": source_str,
         "task": task_str,
@@ -429,6 +440,7 @@ def filter_dromedario_sft(
     excluded_sources: Counter[str] = Counter()
     excluded_tasks: Counter[str] = Counter()
     excluded_domains: Counter[str] = Counter()
+    invalid_structure_breakdown: Counter[str] = Counter()
     kept_sources: Counter[str] = Counter()
     kept_lang_orig: Counter[str] = Counter()
     used_message_columns: Counter[str] = Counter()
@@ -459,6 +471,8 @@ def filter_dromedario_sft(
                     excluded_tasks[res["detail"]] += 1
                 elif reason == "excluded_by_domain" and res.get("detail"):
                     excluded_domains[res["detail"]] += 1
+                elif reason == "invalid_structure" and res.get("detail"):
+                    invalid_structure_breakdown[res["detail"]] += 1
                 for r in res.get("content_reasons", ()):
                     rule_hits[r] += 1
                 if audit_samples_per_reason > 0 and "preview" in res:
@@ -466,6 +480,7 @@ def filter_dromedario_sft(
                     if len(bucket) < audit_samples_per_reason:
                         bucket.append(
                             {
+                                "detail": res.get("detail"),
                                 "code_score": res.get("code_score"),
                                 "math_score": res.get("math_score"),
                                 "stem_score": res.get("stem_score"),
@@ -480,6 +495,9 @@ def filter_dromedario_sft(
                 counts["duplicates_removed"] += 1
                 continue
             seen_hashes.add(content_hash)
+
+            if res["empty_sys_stripped"]:
+                counts["empty_system_prompts_stripped"] += 1
 
             for r in res.get("content_reasons", ()):
                 rule_hits[r] += 1
@@ -594,9 +612,17 @@ def filter_dromedario_sft(
             ("test", test_fraction),
         ):
             if frac > 0.0 and split_stats[split_name]["examples"] == 0:
+                _atomic_write_json(
+                    resolved_output / "audit_samples.json",
+                    {
+                        "rejected_samples": audit_rejected,
+                        "borderline_kept_samples": audit_borderline,
+                    },
+                )
                 raise ValueError(
                     f"Split {split_name!r} received 0 examples (fraction={frac}); "
-                    "check input size or split fractions"
+                    f"counts={dict(sorted(counts.items()))}; "
+                    f"invalid_structure_breakdown={dict(invalid_structure_breakdown.most_common(10))}"
                 )
 
         for handle in handles.values():
@@ -644,6 +670,7 @@ def filter_dromedario_sft(
         "excluded_by_source_top": dict(excluded_sources.most_common(30)),
         "excluded_by_task_top": dict(excluded_tasks.most_common(30)),
         "excluded_by_domain_top": dict(excluded_domains.most_common(30)),
+        "invalid_structure_breakdown": dict(invalid_structure_breakdown.most_common(20)),
         "kept_by_source_top": dict(kept_sources.most_common(30)),
         "kept_by_lang_orig": dict(kept_lang_orig),
         "used_message_columns": dict(used_message_columns),

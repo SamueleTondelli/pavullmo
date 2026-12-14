@@ -11,7 +11,7 @@ import re
 # Nemotron control system prompt & <think> block helpers
 # ---------------------------------------------------------------------------
 
-_NEMOTRON_CONTROL_SYSTEM_RE = re.compile(
+_NEMOTRON_CONTROL_LINE_RE = re.compile(
     r"^\s*(?:"
     r"detailed\s+thinking\s+(?:on|off)"
     r"|/(?:no_think|think)"
@@ -22,23 +22,43 @@ _NEMOTRON_CONTROL_SYSTEM_RE = re.compile(
 )
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
+_OPEN_THINK_TAG_RE = re.compile(r"<think>", re.IGNORECASE)
+_CLOSE_THINK_TAG_RE = re.compile(r"</think>", re.IGNORECASE)
 _ANY_THINK_TAG_RE = re.compile(r"</?think>", re.IGNORECASE)
 
 
 def is_nemotron_control_system_prompt(text: str) -> bool:
     """Return True if a system prompt is solely a Nemotron reasoning control directive."""
-    return bool(_NEMOTRON_CONTROL_SYSTEM_RE.match(text))
+    return bool(_NEMOTRON_CONTROL_LINE_RE.match(text))
+
+
+def clean_nemotron_system_prompt(text: str) -> tuple[str, bool]:
+    """Strip empty content or Nemotron thinking directives from a system prompt.
+
+    Returns (cleaned_text, was_modified_or_dropped).
+    """
+    stripped = text.strip()
+    if not stripped:
+        return "", True
+    lines = stripped.splitlines()
+    kept_lines = [line for line in lines if not _NEMOTRON_CONTROL_LINE_RE.match(line)]
+    if len(kept_lines) == len(lines):
+        return stripped, False
+    cleaned = "\n".join(kept_lines).strip()
+    return cleaned, True
 
 
 def strip_think_blocks(content: str) -> tuple[str, str | None]:
-    """Strip <think>...</think> blocks from assistant text.
+    """Strip <think>...</think> blocks (including implicit-open ...</think>) from assistant text.
 
     Returns (cleaned_text, error_reason). error_reason is:
-    - 'unclosed_think' if an unmatched <think> or </think> tag remains
+    - 'unclosed_think' if an unmatched <think> tag remains
     - 'empty_after_think_strip' if no visible text remains after stripping
     - None when valid
     """
     cleaned = _THINK_BLOCK_RE.sub("", content)
+    if not _OPEN_THINK_TAG_RE.search(cleaned) and _CLOSE_THINK_TAG_RE.search(cleaned):
+        cleaned = _CLOSE_THINK_TAG_RE.split(cleaned)[-1]
     if _ANY_THINK_TAG_RE.search(cleaned):
         return "", "unclosed_think"
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
