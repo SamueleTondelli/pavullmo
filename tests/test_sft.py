@@ -716,6 +716,64 @@ class SFTTrainerTests(unittest.TestCase):
         ])
         self.assertTrue((self.root / "runs" / "cli-sft-resumed" / "checkpoints" / "step_00000002.pt").is_file())
 
+    def test_update_token_weighting_single_allreduce_and_zero_token_guard(self):
+        # Single-batch (bs=4, ga=1) vs accumulated (bs=2, ga=2) on unequal-length examples.
+        full_bs = self.make_trainer(
+            name="token-weight-bs4", batch_size=4, grad_accum_steps=1,
+            epochs=1, max_steps=1, z_loss_coefficient=0.05,
+        )
+        accum = self.make_trainer(
+            name="token-weight-bs2-ga2", batch_size=2, grad_accum_steps=2,
+            epochs=1, max_steps=1, z_loss_coefficient=0.05,
+        )
+        full_bs.train()
+        accum.train()
+        self.assertEqual(full_bs.tokens_seen, accum.tokens_seen)
+        self.assertEqual(full_bs.examples_seen, accum.examples_seen)
+        self.assertAlmostEqual(full_bs.train_loss, accum.train_loss, delta=1e-6)
+        for name, param in full_bs.model.named_parameters():
+            torch.testing.assert_close(accum.model.state_dict()[name], param, atol=1e-5, rtol=1e-4)
+
+        # Verify _update streams microbatches and only performs one all_reduce_sum (after backward).
+        probe = self.make_trainer(
+            name="single-allreduce-check", batch_size=2, grad_accum_steps=2,
+            epochs=1, max_steps=1,
+        )
+        events: list[str] = []
+        orig_fb = probe.forward_backward
+
+        def tracked_fb(*args, **kwargs):
+            events.append("forward_backward")
+            return orig_fb(*args, **kwargs)
+
+        def tracked_all_reduce(tensor: torch.Tensor) -> torch.Tensor:
+            events.append("all_reduce_sum")
+            return tensor
+
+        iterator = probe._train_iterator()
+        with (
+            patch.object(probe, "forward_backward", side_effect=tracked_fb),
+            patch.object(type(probe.distributed), "enabled", property(lambda self: True)),
+            patch.object(probe.distributed, "all_reduce_sum", side_effect=tracked_all_reduce),
+        ):
+            probe._update(iterator)
+        self.assertEqual(events, ["forward_backward", "forward_backward", "all_reduce_sum"])
+
+        # All-masked step must raise without stepping the optimizer.
+        zero_trainer = self.make_trainer(
+            name="zero-active-check", batch_size=2, grad_accum_steps=1,
+            epochs=1, max_steps=1,
+        )
+        before_weight = zero_trainer.model.embeddings.weight.detach().clone()
+        empty_batch = (
+            torch.full((2, 16), 3, dtype=torch.long),
+            torch.full((2, 16), -100, dtype=torch.long),
+        )
+        with self.assertRaisesRegex(RuntimeError, "zero supervised tokens"):
+            zero_trainer._update(iter([empty_batch]))
+        torch.testing.assert_close(zero_trainer.model.embeddings.weight, before_weight)
+        self.assertEqual(zero_trainer.global_step, 0)
+
 
 @unittest.skipUnless(
     (TOKENIZED_DIR / "train" / "metadata.json").is_file(),
