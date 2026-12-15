@@ -289,6 +289,13 @@ class CausalSelfAttention(nn.Module):
 
         query = self.rope(query, position_ids=position_ids)
         key = self.rope(key, position_ids=position_ids)
+        # Under BF16 autocast with FP32 RMSNorm weights, q_norm/k_norm can promote
+        # query and key to FP32 while value stays BF16; flex_attention requires
+        # matching Q/K/V dtypes.
+        if query.dtype != value.dtype:
+            query = query.to(dtype=value.dtype)
+        if key.dtype != value.dtype:
+            key = key.to(dtype=value.dtype)
         return query, key, value
 
     def forward(

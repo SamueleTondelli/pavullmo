@@ -92,6 +92,36 @@ class IntraDocMaskingTests(unittest.TestCase):
             packed_logits[:, len(doc_a) :], b_logits, rtol=1e-5, atol=1e-5,
         )
 
+    def test_project_qkv_aligns_qk_dtype_to_value_when_qknorm_upcasts(self):
+        cfg = ModelConfig(
+            vocab_size=32,
+            n_blocks=1,
+            embed_dim=16,
+            attn_heads=4,
+            num_kv_heads=2,
+            ffn_dim=32,
+            seq_len=16,
+            qk_norm=True,
+            peri_ln=True,
+            split_qkv_projections=True,
+            ffn_bias=False,
+            dropout=0.0,
+        )
+        model = DecoderTransformer(cfg)
+        attn = model.layers[0].attn
+        # Simulate CUDA BF16 autocast where FP32 q_norm/k_norm promote BF16 Q/K to FP32
+        # while V remains BF16 (which flex_attention rejects if unaligned).
+        orig_q_norm = attn.q_norm
+        orig_k_norm = attn.k_norm
+        attn.q_norm = lambda t: orig_q_norm(t).to(torch.float32)  # type: ignore[assignment]
+        attn.k_norm = lambda t: orig_k_norm(t).to(torch.float32)  # type: ignore[assignment]
+        x = torch.randn(2, 8, 16)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            q, k, v = attn.project_qkv(x)
+        self.assertEqual(v.dtype, torch.bfloat16)
+        self.assertEqual(q.dtype, v.dtype)
+        self.assertEqual(k.dtype, v.dtype)
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for FlexAttention test")
     def test_packed_second_doc_matches_standalone_cuda_flex_compiled(self):
         torch.manual_seed(0)
@@ -104,7 +134,10 @@ class IntraDocMaskingTests(unittest.TestCase):
             ffn_dim=128,
             seq_len=256,
             qk_norm=True,
+            peri_ln=True,
+            peri_ln_init="gpt_scaled",
             split_qkv_projections=True,
+            ffn_bias=False,
             dropout=0.0,
         )
         model = DecoderTransformer(cfg).cuda().eval()
