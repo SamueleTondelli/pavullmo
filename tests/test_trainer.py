@@ -1008,6 +1008,60 @@ class TelemetryAndToolsTests(unittest.TestCase):
             self.assertEqual(len(cc_rows), 6)
             self.assertEqual(len(json.loads(cc_json.read_text(encoding="utf-8"))), 6)
 
+    def test_sync_interval_with_off_grid_activation_and_hessian_probes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, token_count in (("train", 640), ("validation", 128)):
+                folder = root / "datasets" / name
+                folder.mkdir(parents=True, exist_ok=True)
+                tokens = [(i * 7 + 3) % 32 for i in range(token_count)]
+                (folder / "tokens-0000.bin").write_bytes(struct.pack(f"<{len(tokens)}H", *tokens))
+                (folder / "metadata.json").write_text(json.dumps({
+                    "storage": {"dtype": "uint16", "endianness": "little", "layout": "flat_token_stream"},
+                    "token_count": token_count,
+                    "tokenizer": {"vocab_size": 32, "sha256": "tok-sha"},
+                    "shards": [{"file": "tokens-0000.bin", "tokens": token_count, "sha256": "s-sha"}],
+                }))
+            cfg = PretrainingConfig.from_dict({
+                "name": "sync-off-grid-probes",
+                "model": {
+                    "vocab_size": 32, "n_blocks": 2, "embed_dim": 16, "attn_heads": 4,
+                    "ffn_dim": 32, "seq_len": 8, "qk_norm": True, "split_qkv_projections": True,
+                },
+                "optimizer": {"kind": "muon_adamw", "lr": 0.01, "adamw": {"fused": False, "weight_decay": 0.0}, "schedule": {"warmup_steps": 1}},
+                "training": {"batch_size": 2, "grad_accum_steps": 1, "max_steps": 5, "seed": 7},
+                "evaluation": {"interval_steps": 100, "steps": 2},
+                "runtime": {
+                    "dataset_dir": str(root / "datasets"), "output_dir": str(root / "runs"),
+                    "runs_csv": str(root / "runs.csv"), "num_workers": 0, "pin_memory": False, "compile_model": False,
+                },
+                "logging": {
+                    "sync_interval_steps": 4,
+                    "diagnostics_interval": 100,
+                    "eos_probe_interval": 100,
+                    "hessian_probe_interval": 3,
+                    "hessian_power_iters": 2,
+                    "hessian_probe_batch_size": 2,
+                    "activation_probe_interval": 250,
+                    "activation_probe_batch_size": 2,
+                },
+                "checkpoint": {"interval_steps": 0, "keep_last": 1},
+                "train_dataset": {"path": "train"},
+                "validation_dataset": {"path": "validation"},
+            })
+            with patch("components.generic_trainer._select_device", return_value=torch.device("cpu")):
+                with PretrainingTrainer(cfg) as trainer:
+                    trainer.train()
+                    self.assertEqual(trainer.global_step, 5)
+            from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+            ea = EventAccumulator(str(root / "runs/sync-off-grid-probes/tensorboard"), size_guidance={"scalars": 0}).Reload()
+            tags = set(ea.Tags().get("scalars", []))
+            self.assertIn("train/gradient_norm", tags)
+            self.assertIn("activation/residual_growth_ratio", tags)
+            self.assertIn("eos/hessian_lambda_max", tags)
+            grad_steps = [e.step for e in ea.Scalars("train/gradient_norm")]
+            self.assertEqual(grad_steps, [1, 2, 3, 4, 5])
+
 
 if __name__ == "__main__":
     unittest.main()

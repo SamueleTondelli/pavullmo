@@ -418,7 +418,15 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
     def _is_scheduled_diag_step(self, step: int, interval: int) -> bool:
         return bool(interval > 0 and (step == 1 or step == self.total_steps or step % interval == 0))
 
-    def _should_sync_step(self, step: int, *, run_diag: bool, run_eos: bool) -> bool:
+    def _should_sync_step(
+        self,
+        step: int,
+        *,
+        run_diag: bool,
+        run_eos: bool,
+        run_hessian: bool = False,
+        run_act: bool = False,
+    ) -> bool:
         sync_interval = self.config.logging.sync_interval_steps
         validate_step = (
             step % self.config.evaluation.interval_steps == 0
@@ -437,6 +445,8 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
             or step % sync_interval == 0
             or run_diag
             or run_eos
+            or run_hessian
+            or run_act
             or validate_step
             or checkpoint_step
             or throughput_step
@@ -711,7 +721,13 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
             self._pending_step_stats.append(
                 (next_step, step_stats_5, lr_metrics, self.tokens_seen + tokens_global)
             )
-            sync_now = self._should_sync_step(next_step, run_diag=run_diag, run_eos=run_eos)
+            sync_now = self._should_sync_step(
+                next_step,
+                run_diag=run_diag,
+                run_eos=run_eos,
+                run_hessian=run_hessian,
+                run_act=run_act,
+            )
             objective_sum = 0.0
             gradient_norm = 0.0
             unclip_scale = 1.0
@@ -1045,16 +1061,17 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
                                     if math.isfinite(value):
                                         self.writer.add_scalar(name, value, past_step)
                             self._flushed_step_metrics.clear()
+                        synced_this_step = "train/gradient_norm" in metrics
                         if metrics:
                             if self.device.type == "cuda":
                                 metrics["runtime/cuda_peak_allocated_bytes"] = torch.cuda.max_memory_allocated(self.device)
                             for name, value in metrics.items():
                                 if math.isfinite(value):
                                     self.writer.add_scalar(name, value, self.global_step)
-                            logger.info("step={}/{} train_loss={:.6f} gradient_norm={:.6f} lr={:.6g}",
-                                        self.global_step, self.total_steps, self.train_loss,
-                                        metrics["train/gradient_norm"], metrics["train/learning_rate"])
-                        synced_this_step = bool(metrics)
+                            if synced_this_step and "train/learning_rate" in metrics:
+                                logger.info("step={}/{} train_loss={:.6f} gradient_norm={:.6f} lr={:.6g}",
+                                            self.global_step, self.total_steps, self.train_loss,
+                                            metrics["train/gradient_norm"], metrics["train/learning_rate"])
                         stop_now = (
                             sync_stop_requested()
                             if (synced_this_step or not self.distributed.enabled)
