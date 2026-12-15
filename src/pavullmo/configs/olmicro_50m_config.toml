@@ -8,4 +8,3 @@ attn_heads = 4
 num_kv_heads = 2
 ffn_dim = 4096
 seq_len = 1024
-canon_layers = false

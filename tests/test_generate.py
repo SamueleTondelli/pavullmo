@@ -120,16 +120,16 @@ class LegacyMigrationTests(unittest.TestCase):
         layouts = [
             {},
             {"split_qkv_projections": True, "qk_norm": True},
-            {"canon_layers": True, "attn_bias": True},
-            {"split_qkv_projections": True, "qk_norm": True, "canon_layers": True,
-             "canon_kernel_size": 5, "attn_bias": True, "initialization": "gpt_scaled"},
+            {"attn_bias": True},
+            {"split_qkv_projections": True, "qk_norm": True,
+             "attn_bias": True, "initialization": "gpt_scaled"},
         ]
         for settings in layouts:
             with self.subTest(settings=settings), tempfile.TemporaryDirectory() as folder:
                 original = DecoderTransformer(small_config(**settings)).eval()
                 run, checkpoint = legacy_run(
                     folder, original,
-                    omitted=("split_qkv_projections", "canon_layers", "canon_kernel_size", "attn_bias", "qk_norm"),
+                    omitted=("split_qkv_projections", "attn_bias", "qk_norm"),
                     string_values=True,
                 )
                 event = run / "events.out.tfevents.old"
@@ -165,7 +165,6 @@ class LegacyMigrationTests(unittest.TestCase):
             loaded, _, _ = generate.load_model(run, torch.device("cpu"))
             self.assertFalse(loaded.config.qk_norm)
             self.assertFalse(loaded.config.split_qkv_projections)
-            self.assertFalse(loaded.config.canon_layers)
             path = run / "config.toml"
             before = path.read_bytes()
             with self.assertRaises(FileExistsError):

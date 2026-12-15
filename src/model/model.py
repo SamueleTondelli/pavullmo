@@ -1,104 +1,8 @@
-import math
-from collections.abc import Callable
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.checkpoint import checkpoint
 
 from config import ModelConfig
-
-CANON_KERNEL_SIZE = 4
-
-
-class CausalDepthwiseConv(nn.Conv1d):
-    """Residual causal depthwise convolution using causal-conv1d on CUDA.
-
-    Retain Conv1d's parameter layout and initialization for existing checkpoints.
-    CPU inputs and kernel sizes/dtypes unsupported by the CUDA kernel use Conv1d.
-    """
-
-    def __init__(self, channels: int, kernel_size: int = CANON_KERNEL_SIZE):
-        if channels <= 0:
-            raise ValueError("channels must be positive")
-        if kernel_size <= 0:
-            raise ValueError("kernel_size must be positive")
-        super().__init__(
-            in_channels=channels,
-            out_channels=channels,
-            kernel_size=kernel_size,
-            groups=channels,
-            padding=kernel_size - 1,
-            bias=False,
-        )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if x.ndim != 3:
-            raise ValueError("Canon input must have shape [batch, sequence, channels]")
-        if x.size(-1) != self.in_channels:
-            raise ValueError(
-                f"expected {self.in_channels} channels, got {x.size(-1)}"
-            )
-
-        inputs = x.transpose(1, 2)
-        supported_dtypes = (torch.float32, torch.float16, torch.bfloat16)
-        if (
-            x.is_cuda
-            and self.kernel_size[0] in (2, 3, 4)
-            and x.dtype in supported_dtypes
-            and self.weight.dtype in supported_dtypes
-        ):
-            # Import only on CUDA so CPU use needs no CUDA extension installed.
-            from causal_conv1d import causal_conv1d_fn
-
-            # The custom op does not autocast itself. Keep parameters in FP32
-            # while computing with the activation dtype selected by training.
-            if torch.is_autocast_enabled("cuda"):
-                inputs = inputs.to(torch.get_autocast_dtype("cuda"))
-            # PyTorch 2.9 cannot trace the package's mutable custom op with a
-            # noncontiguous output. Its output inherits the input's layout.
-            # The eager channel-last kernel also needs alignment to 8.
-            if torch.compiler.is_compiling() or (
-                inputs.stride(1) == 1
-                and inputs.stride(2) > 1
-                and (
-                    self.in_channels % 8 != 0
-                    or inputs.stride(0) % 8 != 0
-                    or inputs.stride(2) % 8 != 0
-                )
-            ):
-                inputs = inputs.contiguous()
-            convolved = causal_conv1d_fn(
-                inputs, self.weight.squeeze(1), bias=None, activation=None
-            )
-        else:
-            # Conv1d pads both sides; truncation keeps only causal outputs.
-            convolved = super().forward(inputs)[..., :x.size(1)]
-        convolved = convolved.transpose(1, 2)
-        return x + convolved
-
-
-class CanonLayer(CausalDepthwiseConv):
-    """Canon-A/C operate on the residual embedding width."""
-
-    def __init__(self, config: ModelConfig):
-        super().__init__(config.embed_dim, config.canon_kernel_size)
-
-
-class CanonAttentionLayer(CausalDepthwiseConv):
-    """Canon-B operates on concatenated Q, K and V projections."""
-
-    def __init__(self, config: ModelConfig):
-        kv_heads = config.num_kv_heads or config.attn_heads
-        kv_dimension = kv_heads * (config.embed_dim // config.attn_heads)
-        super().__init__(config.embed_dim + 2 * kv_dimension, config.canon_kernel_size)
-
-
-class CanonFFNLayer(CausalDepthwiseConv):
-    """Canon-D operates on concatenated gate and up projections."""
-
-    def __init__(self, config: ModelConfig):
-        super().__init__(2 * config.ffn_dim, config.canon_kernel_size)
 
 
 class RoPE(nn.Module):
@@ -128,6 +32,8 @@ class RoPE(nn.Module):
 
         self.register_buffer("rope_cos", cos, persistent=False)
         self.register_buffer("rope_sin", sin, persistent=False)
+        self.register_buffer("rope_cos_bf16", cos.to(torch.bfloat16), persistent=False)
+        self.register_buffer("rope_sin_bf16", sin.to(torch.bfloat16), persistent=False)
 
     @staticmethod
     def _rotate_half(x: torch.Tensor) -> torch.Tensor:
@@ -149,19 +55,26 @@ class RoPE(nn.Module):
                 f"sequence length {sequence_length} exceeds RoPE limit {self.seq_len}"
             )
 
-        # Add leading singleton dimensions so the cache broadcasts over batches
-        # and attention heads. Casting avoids promoting fp16/bf16 activations to fp32.
-        cos = self.rope_cos[:sequence_length].to(dtype=x.dtype)
-        sin = self.rope_sin[:sequence_length].to(dtype=x.dtype)
-        for _ in range(x.ndim - 2):
-            cos = cos.unsqueeze(0)
-            sin = sin.unsqueeze(0)
+        # Reuse pre-cast BF16 tables on the training hot path to avoid per-layer casts.
+        if x.dtype == torch.bfloat16:
+            cos = self.rope_cos_bf16[:sequence_length]
+            sin = self.rope_sin_bf16[:sequence_length]
+        elif x.dtype == self.rope_cos.dtype:
+            cos = self.rope_cos[:sequence_length]
+            sin = self.rope_sin[:sequence_length]
+        else:
+            cos = self.rope_cos[:sequence_length].to(dtype=x.dtype)
+            sin = self.rope_sin[:sequence_length].to(dtype=x.dtype)
+
+        shape = (*((1,) * (x.ndim - 2)), sequence_length, self.head_dim)
+        cos = cos.view(shape)
+        sin = sin.view(shape)
 
         return x * cos + self._rotate_half(x) * sin
 
 
 class CausalSelfAttention(nn.Module):
-    def __init__(self, config: ModelConfig):
+    def __init__(self, config: ModelConfig, *, rope: RoPE | None = None):
         super().__init__()
         num_heads = config.attn_heads
         embed_dimension = config.embed_dim
@@ -169,7 +82,7 @@ class CausalSelfAttention(nn.Module):
         head_dim = embed_dimension // num_heads
         num_kv_heads = config.num_kv_heads or num_heads
         kv_dimension = num_kv_heads * head_dim
-        self.rope = RoPE(config)
+        self.rope = rope if rope is not None else RoPE(config)
         self.q_norm = nn.RMSNorm(head_dim) if config.qk_norm else nn.Identity()
         self.k_norm = nn.RMSNorm(head_dim) if config.qk_norm else nn.Identity()
         self.split_qkv_projections = config.split_qkv_projections
@@ -189,12 +102,10 @@ class CausalSelfAttention(nn.Module):
         self.kv_dimension = kv_dimension
         self.embed_dimension = embed_dimension
 
-        self.cb = CanonAttentionLayer(config) if config.canon_layers else None
-
     def project_qkv(
         self, x: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Compute normalized, Canon-B mixed (when enabled), and RoPE-rotated Q, K, V."""
+        """Compute normalized and RoPE-rotated Q, K, V."""
         if self.split_qkv_projections:
             qkv_weight = torch.cat(
                 [self.q_proj.weight, self.k_proj.weight, self.v_proj.weight], dim=0
@@ -223,38 +134,13 @@ class CausalSelfAttention(nn.Module):
         key = key.view(
             batch_size, sequence_length, self.num_kv_heads, head_dim
         ).transpose(1, 2)
+        value = value.view(
+            batch_size, sequence_length, self.num_kv_heads, head_dim
+        ).transpose(1, 2)
 
         query = self.q_norm(query)
         key = self.k_norm(key)
 
-        if self.cb is not None:
-            # Canon-B acts jointly on the normalized Q, K, and V projections.
-            # Move Q/K back to dimension-last before applying the sequence mixer.
-            projected = torch.cat(
-                [
-                    query.transpose(1, 2).reshape(
-                        batch_size, sequence_length, self.embed_dimension
-                    ),
-                    key.transpose(1, 2).reshape(
-                        batch_size, sequence_length, self.kv_dimension
-                    ),
-                    value,
-                ],
-                dim=-1,
-            )
-            query, key, value = self.cb(projected).split(
-                (self.embed_dimension, self.kv_dimension, self.kv_dimension), dim=-1,
-            )
-            query = query.view(
-                batch_size, sequence_length, self.num_heads, head_dim
-            ).transpose(1, 2)
-            key = key.view(
-                batch_size, sequence_length, self.num_kv_heads, head_dim
-            ).transpose(1, 2)
-
-        value = value.view(
-            batch_size, sequence_length, self.num_kv_heads, head_dim
-        ).transpose(1, 2)
         query = self.rope(query)
         key = self.rope(key)
         return query, key, value
@@ -290,24 +176,25 @@ class SwiGLUFFN(nn.Module):
         self.w1 = nn.Linear(dim, hidden_dim, bias=bias)
         self.w2 = nn.Linear(hidden_dim, dim, bias=bias)
         self.w3 = nn.Linear(dim, hidden_dim, bias=bias)
-        self.cd = CanonFFNLayer(config) if config.canon_layers else None
 
     def forward(self, x):
-        gate = self.w1(x)
-        up = self.w3(x)
-        if self.cd is not None:
-            cat = torch.cat([gate, up], dim=-1)
-            gate, up = self.cd(cat).chunk(2, dim=-1)
+        w13_weight = torch.cat([self.w1.weight, self.w3.weight], dim=0)
+        w13_bias = (
+            None
+            if self.w1.bias is None
+            else torch.cat([self.w1.bias, self.w3.bias], dim=0)
+        )
+        gate, up = F.linear(x, w13_weight, w13_bias).chunk(2, dim=-1)
         return self.w2(F.silu(gate) * up)
 
 
 class TransformerBlock(nn.Module):
-    def __init__(self, config: ModelConfig):
+    def __init__(self, config: ModelConfig, *, rope: RoPE | None = None):
         super().__init__()
         embed_dim = config.embed_dim
         self.embed_dim = embed_dim
         self.attn_norm = nn.RMSNorm(embed_dim)
-        self.attn = CausalSelfAttention(config)
+        self.attn = CausalSelfAttention(config, rope=rope)
         self.post_attn_norm = nn.RMSNorm(embed_dim) if config.peri_ln else nn.Identity()
         self.attn_dropout = nn.Dropout(config.dropout)
 
@@ -321,23 +208,14 @@ class TransformerBlock(nn.Module):
                 self.post_attn_norm.weight.fill_(post_norm_scale)
                 self.post_ffn_norm.weight.fill_(post_norm_scale)
 
-        self.canon_layers = config.canon_layers
-        if config.canon_layers:
-            self.ca = CanonLayer(config)
-            self.cc = CanonLayer(config)
-
     def attn_residual(self, x: torch.Tensor) -> torch.Tensor:
         x = self.attn_norm(x)
-        if self.canon_layers:
-            x = self.ca(x)
         x = self.attn(x)
         x = self.post_attn_norm(x)
         return self.attn_dropout(x)
 
     def ffn_residual(self, x: torch.Tensor) -> torch.Tensor:
         x = self.ffn_norm(x)
-        if self.canon_layers:
-            x = self.cc(x)
         x = self.ffn(x)
         x = self.post_ffn_norm(x)
         return self.ffn_dropout(x)
@@ -345,130 +223,6 @@ class TransformerBlock(nn.Module):
     def forward(self, x):
         x = x + self.attn_residual(x)
         return x + self.ffn_residual(x)
-
-
-def _can_activation_checkpoint(tensor: torch.Tensor) -> bool:
-    if not torch.is_grad_enabled():
-        return False
-    if torch.compiler.is_compiling():
-        return True
-    return (
-        torch._C._functorch.maybe_current_level() is None
-        and not torch._C._functorch.is_functorch_wrapped_tensor(tensor)
-    )
-
-
-class BlockAttnResGate(nn.Module):
-    """Depth-wise softmax gate over completed block summaries and current partial sum."""
-
-    def __init__(self, embed_dim: int):
-        super().__init__()
-        self.key_norm = nn.RMSNorm(embed_dim)
-        self.query = nn.Parameter(torch.zeros(embed_dim))
-        self.reset_parameters()
-
-    @torch.no_grad()
-    def reset_parameters(self) -> None:
-        self.key_norm.reset_parameters()
-        nn.init.zeros_(self.query)
-
-    def _forward_impl(self, *sources: torch.Tensor) -> torch.Tensor:
-        out_dtype = sources[0].dtype
-        query = self.query.to(dtype=out_dtype)
-        logits = torch.stack(
-            [torch.matmul(self.key_norm(src), query).float() for src in sources],
-            dim=0,
-        )
-        alpha = F.softmax(logits, dim=0).to(dtype=out_dtype)
-        out = alpha[0].unsqueeze(-1) * sources[0]
-        for idx in range(1, len(sources)):
-            out = out + alpha[idx].unsqueeze(-1) * sources[idx]
-        return out
-
-    def forward(self, sources: list[torch.Tensor]) -> torch.Tensor:
-        if len(sources) == 1:
-            if torch.is_grad_enabled():
-                zero_touch = (self.query.sum() + self.key_norm.weight.sum()).to(
-                    dtype=sources[0].dtype
-                ) * 0.0
-                return sources[0] + zero_touch
-            return sources[0]
-        if _can_activation_checkpoint(sources[0]):
-            return checkpoint(self._forward_impl, *sources, use_reentrant=False)
-        return self._forward_impl(*sources)
-
-
-def sinkhorn_knopp(logits: torch.Tensor, iters: int) -> torch.Tensor:
-    """Project mixing logits onto the Birkhoff polytope via Sinkhorn-Knopp normalization."""
-    log_alpha = logits.float()
-    mat = torch.exp(log_alpha - log_alpha.amax(dim=(-2, -1), keepdim=True))
-    for _ in range(iters):
-        mat = mat / mat.sum(dim=-1, keepdim=True).clamp_min(1e-12)
-        mat = mat / mat.sum(dim=-2, keepdim=True).clamp_min(1e-12)
-    return mat
-
-
-class MHCSublayer(nn.Module):
-    """Manifold-Constrained Hyper-Connection residual mixer (arXiv:2512.24880)."""
-
-    def __init__(self, embed_dim: int, streams: int, sinkhorn_iters: int):
-        super().__init__()
-        self.embed_dim = embed_dim
-        self.streams = streams
-        self.sinkhorn_iters = sinkhorn_iters
-        flat_dim = streams * embed_dim
-        self.norm = nn.RMSNorm(flat_dim)
-        self.phi_pre = nn.Linear(flat_dim, streams, bias=False)
-        self.phi_post = nn.Linear(flat_dim, streams, bias=False)
-        self.phi_res = nn.Linear(flat_dim, streams * streams, bias=False)
-        self.alpha_pre = nn.Parameter(torch.full((), 0.01))
-        self.alpha_post = nn.Parameter(torch.full((), 0.01))
-        self.alpha_res = nn.Parameter(torch.full((), 0.01))
-        self.b_pre = nn.Parameter(torch.empty(streams))
-        self.b_post = nn.Parameter(torch.empty(streams))
-        self.b_res = nn.Parameter(torch.empty(streams, streams))
-        self.reset_parameters()
-
-    @torch.no_grad()
-    def reset_parameters(self) -> None:
-        self.norm.reset_parameters()
-        for proj in (self.phi_pre, self.phi_post, self.phi_res):
-            nn.init.normal_(proj.weight, mean=0.0, std=0.01)
-        self.alpha_pre.fill_(0.01)
-        self.alpha_post.fill_(0.01)
-        self.alpha_res.fill_(0.01)
-        init_pre = math.log(1.0 / max(self.streams - 1, 1)) if self.streams > 1 else 0.0
-        self.b_pre.fill_(init_pre)
-        self.b_post.zero_()
-        self.b_res.copy_(4.0 * torch.eye(self.streams, device=self.b_res.device, dtype=self.b_res.dtype))
-
-    def _compute_mixing(
-        self,
-        x_streams: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        batch_size, seq_len, n_streams, embed_dim = x_streams.shape
-        flat = self.norm(x_streams.reshape(batch_size, seq_len, n_streams * embed_dim))
-        h_pre = torch.sigmoid(self.alpha_pre * self.phi_pre(flat) + self.b_pre)
-        h_post = 2.0 * torch.sigmoid(self.alpha_post * self.phi_post(flat) + self.b_post)
-        h_res_logits = (self.alpha_res * self.phi_res(flat)).view(
-            batch_size, seq_len, n_streams, n_streams,
-        ) + self.b_res
-        h_res = sinkhorn_knopp(h_res_logits, self.sinkhorn_iters).to(dtype=x_streams.dtype)
-        h_in = torch.einsum("bsn,bsnd->bsd", h_pre.to(dtype=x_streams.dtype), x_streams)
-        return h_in, h_res, h_post.to(dtype=x_streams.dtype)
-
-    def forward(
-        self,
-        x_streams: torch.Tensor,
-        sublayer_fn: Callable[[torch.Tensor], torch.Tensor],
-    ) -> torch.Tensor:
-        if _can_activation_checkpoint(x_streams):
-            h_in, h_res, h_post = checkpoint(self._compute_mixing, x_streams, use_reentrant=False)
-        else:
-            h_in, h_res, h_post = self._compute_mixing(x_streams)
-        delta = sublayer_fn(h_in)
-        x_res = torch.einsum("bsij,bsjd->bsid", h_res, x_streams)
-        return x_res + torch.einsum("bsn,bsd->bsnd", h_post.to(dtype=delta.dtype), delta)
 
 
 class DecoderTransformer(nn.Module):
@@ -482,28 +236,11 @@ class DecoderTransformer(nn.Module):
         self.initialization_std = config.initialization_std
         self.n_blocks = config.n_blocks
         self.peri_ln_init = config.peri_ln_init
-        self.residual_kind = config.residual_kind
         self.embeddings = nn.Embedding(config.vocab_size, config.embed_dim)
+        self.rope = RoPE(config)
         self.layers = nn.ModuleList(
-            TransformerBlock(config) for _ in range(config.n_blocks)
+            TransformerBlock(config, rope=self.rope) for _ in range(config.n_blocks)
         )
-        if config.residual_kind == "block_attnres":
-            self.attnres_attn_gates = nn.ModuleList(
-                BlockAttnResGate(config.embed_dim) for _ in range(config.n_blocks)
-            )
-            self.attnres_ffn_gates = nn.ModuleList(
-                BlockAttnResGate(config.embed_dim) for _ in range(config.n_blocks)
-            )
-            self.attnres_final_gate = BlockAttnResGate(config.embed_dim)
-        elif config.residual_kind == "mhc":
-            self.mhc_attn_layers = nn.ModuleList(
-                MHCSublayer(config.embed_dim, config.mhc_streams, config.mhc_sinkhorn_iters)
-                for _ in range(config.n_blocks)
-            )
-            self.mhc_ffn_layers = nn.ModuleList(
-                MHCSublayer(config.embed_dim, config.mhc_streams, config.mhc_sinkhorn_iters)
-                for _ in range(config.n_blocks)
-            )
         self.norm = nn.RMSNorm(config.embed_dim)
 
         if config.initialization != "pytorch_default":
@@ -531,9 +268,6 @@ class DecoderTransformer(nn.Module):
             elif isinstance(module, nn.RMSNorm):
                 module.reset_parameters()
 
-        # Canon layers intentionally retain Conv1d's default fan-in
-        # initialization instead of the transformer's linear-layer std.
-
         if self.initialization == "gpt_scaled":
             residual_std = self.initialization_std / (2 * self.n_blocks) ** 0.5
             for layer in self.layers:
@@ -548,50 +282,14 @@ class DecoderTransformer(nn.Module):
                 if isinstance(layer.post_ffn_norm, nn.RMSNorm):
                     layer.post_ffn_norm.weight.fill_(post_norm_scale)
 
-        # Preserve specialized zero/identity/manifold initialization for residual mixers.
-        for module in self.modules():
-            if isinstance(module, (BlockAttnResGate, MHCSublayer)):
-                module.reset_parameters()
-
-    def forward(self, x):
+    def forward_hidden(self, x: torch.Tensor) -> torch.Tensor:
         x = self.embeddings(x)
-        if self.residual_kind == "standard":
-            for layer in self.layers:
-                x = layer(x)
-        elif self.residual_kind == "block_attnres":
-            num_blocks = min(self.config.attnres_blocks, self.n_blocks)
-            block_end = {
-                math.ceil((b + 1) * self.n_blocks / num_blocks) - 1
-                for b in range(num_blocks)
-            }
-            blocks: list[torch.Tensor] = [x]
-            partial: torch.Tensor | None = None
-            for layer_idx, layer in enumerate(self.layers):
-                sources = blocks if partial is None else [*blocks, partial]
-                h_attn = self.attnres_attn_gates[layer_idx](sources)
-                delta_attn = layer.attn_residual(h_attn)
-                partial = delta_attn if partial is None else partial + delta_attn
+        for layer in self.layers:
+            x = layer(x)
+        return self.norm(x)
 
-                h_ffn = self.attnres_ffn_gates[layer_idx]([*blocks, partial])
-                delta_ffn = layer.ffn_residual(h_ffn)
-                partial = partial + delta_ffn
-
-                if layer_idx in block_end:
-                    blocks.append(partial)
-                    partial = None
-            final_sources = blocks if partial is None else [*blocks, partial]
-            x = self.attnres_final_gate(final_sources)
-        elif self.residual_kind == "mhc":
-            streams = (
-                x.unsqueeze(-2)
-                .expand(-1, -1, self.config.mhc_streams, -1)
-                .contiguous()
-            )
-            for layer_idx, layer in enumerate(self.layers):
-                streams = self.mhc_attn_layers[layer_idx](streams, layer.attn_residual)
-                streams = self.mhc_ffn_layers[layer_idx](streams, layer.ffn_residual)
-            x = streams.mean(dim=-2)
-        else:
-            raise ValueError(f"unsupported residual_kind: {self.residual_kind!r}")
-        x = self.norm(x)
-        return F.linear(x, self.embeddings.weight, bias=None)
+    def forward(self, x: torch.Tensor, *, return_hidden: bool = False) -> torch.Tensor:
+        hidden = self.forward_hidden(x)
+        if return_hidden:
+            return hidden
+        return F.linear(hidden, self.embeddings.weight, bias=None)

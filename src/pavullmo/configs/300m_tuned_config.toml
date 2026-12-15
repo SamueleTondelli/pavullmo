@@ -10,7 +10,6 @@ initialization = "gpt_scaled"
 initialization_std = 0.02
 qk_norm = true
 split_qkv_projections = true
-canon_layers = false
 dropout = 0.0
 
 [optimizer]

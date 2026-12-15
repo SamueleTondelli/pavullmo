@@ -96,3 +96,27 @@ Comparison of the four 300M-class (18-block, `d=768`, GQA 6:3, `qk_norm=true`, `
 - **Clear winner: `ab02` (`periln_clean`, `nlm=1.0`).** Beats `ab01` by `-0.00314` nats at 2.5B while cutting `block_norm` `g*w` CV **3.8×** (`0.57 → 0.15`), `layer_18/rms` **2.5×** (`21.5 → 8.77`), early `mean_sublayer_ratio` **4×** (`1.77 → 0.45`), `final_norm` `s_pre` p95 nearly **2×** (`4.71 → 2.58`), `z_loss` **3.6×** (`239 → 66`), and eliminating the FFN-bias AdamW group completely.
 - **Rule out `nlm = 0.5` (`ab03`):** Hurt val loss by `+0.00404` nats vs `ab02` and triggered EoS self-stabilization (`adamw_precond_sharpness_ratio` jumped `2.88 → 4.90`, peak `8.85`). Keep `norm_lr_multiplier = 1.0`.
 - **`ab05` (`block_attnres`) OOM root cause:** Our DDP `use_autograd_grad` fix resolved the `norm.weight marked ready twice` error, but `BlockAttnResGate.forward` only enables activation checkpointing `if self.training`, which is `False` during the eager EoS probe (`self.model.eval()`), blowing past 265 GiB at `batch_size = 128`. Fix: check `torch.is_grad_enabled()` instead of `self.training` in `BlockAttnResGate.forward` (and/or use `batch_size=64, grad_accum_steps=2`).
+
+---
+
+## 7. `261214` Results: Full 10B `ab02` + 2.5B `ab04` & Fixed `ab05` (`block_attnres`)
+
+### Full 10B (`fw2hq_full_v2`, 9737 steps)
+| Run | `val_end` (Δ vs `tokv2_4e-3`) | `layer_18/rms` (`growth`) | `max_logit` (`L0`) | `grad_norm` p95 / max | `blk_norm` `w_rms` / `g*w` med | `adamw` EoS med / peak | `lse` (`z_loss`) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `tokv2_300m_alr4e-3_10b` | `2.57545` (`0`) | *(no probe)* | *(no probe)* | `0.102 / 0.138` | `0.92 / 4.1` | `2.35 / 5.04` | *(no probe)* |
+| `tokv2_300m_periln_alr6e-3_mlr2x_mwd0.05_10b` | **`2.56586` (`-0.0096`)** | `47.2` (`110.6×`) | `46.0` (`46.0`) | `0.508 / 0.990` | `1.47 / 26.9` | `2.62 / 11.82` | `15.09` (`0`) |
+| **`261214_ab02_periln_clean_alr6e-3_mlr2x_10b`** | **`2.56846` (`-0.0070`)** | **`24.7` (`61.0×`)** | **`23.4` (`18.9`)** | **`0.319 / 0.576`** | **`0.98 / 14.1`** | **`1.26 / 2.72`** | **`6.19` (`47.6`)** |
+
+- `261214_ab02` (4× B300, `grad_accum=2`) cured **every** stability issue from the earlier Peri-LN 10B run: AdamW EoS peak dropped **4.3×** (`11.82 → 2.72`, med `1.26`), Layer-0 `max_logit` dropped **2.4×** (`46.0 → 18.9`), `layer_18/rms` halved (`47.2 → 24.7`), `block_norm` stayed dead-on `0.98` RMS, `grad_norm` max dropped `0.99 → 0.58`, and `lse` dropped `15.1 → 6.2`, at a tiny `+0.0026` nat trade-off (from `z_loss=1e-4` regularization).
+
+### Complete 2.5B Matrix (`fw2hq_full_v2`, 2400 steps)
+| Run | `val_end` (Δ vs `ab01`) | `layer_18/rms` (`growth`) | `sink_pos0` | `adamw` EoS med / peak | Verdict |
+|---|---:|---:|---:|---:|---|
+| `ab01` (`periln_base`) | `2.76410` (`0`) | `21.5` (`103.9×`) | `0.0644` | `2.01 / 6.20` | Baseline |
+| `ab02` (`periln_clean`) | `2.76096` (`-0.0031`) | **`8.77` (`44.6×`)** | `0.0761` | `2.88 / 5.14` | Best Peri-LN |
+| `ab03` (`periln_clean` + `nlm=0.5`) | `2.76500` (`+0.0009`) | `5.68` (`29.8×`) | `0.0693` | `4.90 / 8.85` | Ruled out |
+| `ab04` (`periln_clean` + `mlr=3x, mwd=0.075`) | `2.78925` (`+0.0252`) | `6.81` (`35.7×`) | `0.1041` | `4.86 / 8.16` | Ruled out (`mlr=3x` too high) |
+| **`ab05` (`block_attnres_clean`, `peri_ln=F`)** | **`2.75134` (`-0.0128`)** | `255.4` (`1,213×`) | **`0.0118`** | `5.36 / 14.60` | **Massive loss win (-0.0096 vs `ab02`)!** |
+
+- **Key next hypothesis:** `block_attnres` + `peri_ln=true` (`peri_ln_init=gpt_scaled`) composes out of the box in `model.py` and could combine `ab05`'s `-0.010` nat loss win and near-zero attention sinks (`0.0118`) with `ab02`'s bounded residual growth (`~25` vs `255`) and calm AdamW sharpness (`1.26` vs `5.36`).

@@ -50,13 +50,12 @@ class GQAConfigTests(unittest.TestCase):
                 value = value.repeat_interleave(repeats, dim=-3)
             return sdpa(query, key, value, **kwargs)
 
-        for heads, split, canon in itertools.product((0, 1, 2, 4), (False, True), (False, True)):
-            with self.subTest(heads=heads, split=split, canon=canon):
+        for heads, split in itertools.product((0, 1, 2, 4), (False, True)):
+            with self.subTest(heads=heads, split=split):
                 model = DecoderTransformer(
                     model_config(
                         num_kv_heads=heads,
                         split_qkv_projections=split,
-                        canon_layers=canon,
                         qk_norm=True,
                     )
                 ).eval()
@@ -80,7 +79,7 @@ class GQAConfigTests(unittest.TestCase):
                 models_dir.mkdir(parents=True)
                 config = model_config(
                     num_kv_heads=heads, split_qkv_projections=split,
-                    canon_layers=True, qk_norm=True,
+                    qk_norm=True,
                 )
                 model = DecoderTransformer(config).eval()
                 values = {name.upper(): value for name, value in config.to_dict().items()}

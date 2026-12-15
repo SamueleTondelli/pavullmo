@@ -1,0 +1,53 @@
+# Partial preset for the 300M Peri-LN clean pretraining baseline on Curiosity v2
+# without WSD cooldown (constant plateau LR after warmup), ready to branch directly
+# into midtraining from any saved checkpoint.
+#
+# Matches 261214_ab02_periln_clean_alr6e-3_mlr2x_10b architecture/optimizer settings,
+# with decay_fraction = 0.0 and full training-state checkpoints every 2000 steps.
+# Provide name, train_dataset.path, validation_dataset.path, and runtime paths via --override.
+
+extends = ["curiosity_300m_eos_sweep_config.toml"]
+
+[model]
+peri_ln = true
+peri_ln_init = "gpt_scaled"
+ffn_bias = false
+
+[optimizer]
+lr = 0.006
+norm_lr_multiplier = 1.0
+
+[optimizer.muon]
+lr_multiplier = 2.0
+weight_decay = 0.05
+adjust_lr_fn = "match_rms_adamw"
+
+[optimizer.schedule]
+kind = "wsd"
+min_lr = 0.0
+warmup_steps = 219
+decay_fraction = 0.0
+
+[training]
+batch_size = 128
+grad_accum_steps = 1
+epochs = 1
+max_steps = 0
+max_grad_norm = 1.0
+z_loss_coefficient = 0.0001
+seed = 42
+
+[evaluation]
+interval_steps = 500
+steps = 14
+
+[logging]
+diagnostics_interval = 100
+eos_probe_interval = 100
+hessian_probe_interval = 500
+activation_probe_interval = 250
+
+[checkpoint]
+interval_steps = 2000
+keep_last = 6
+save_training_state = true

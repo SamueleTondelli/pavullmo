@@ -18,6 +18,7 @@ from typing import Any, Self
 
 import torch
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 from loguru import logger
 from pydantic import BaseModel
 from torch.nn.parallel import DistributedDataParallel
@@ -48,6 +49,88 @@ from .profiling import (
     nvtx_range,
     parse_profile_step_window,
 )
+
+
+LM_HEAD_LOSS_CHUNK_SIZE = 2048
+
+
+def _chunk_ce_and_z_loss(
+    hidden_chunk: torch.Tensor,
+    weight: torch.Tensor,
+    targets_chunk: torch.Tensor,
+    z_loss_coefficient: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    logits = F.linear(hidden_chunk, weight, bias=None)
+    ce_sum = F.cross_entropy(logits, targets_chunk, reduction="sum")
+    if z_loss_coefficient:
+        z_sum = logits.float().logsumexp(dim=-1).square().sum()
+    else:
+        z_sum = ce_sum.new_zeros(())
+    return ce_sum, z_sum
+
+
+def _chunked_linear_cross_entropy(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    targets: torch.Tensor,
+    *,
+    z_loss_coefficient: float = 0.0,
+    chunk_size: int = LM_HEAD_LOSS_CHUNK_SIZE,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    flat_hidden = hidden.reshape(-1, hidden.size(-1))
+    flat_targets = targets.reshape(-1)
+    num_tokens = flat_targets.numel()
+    if num_tokens <= chunk_size:
+        ce_sum, z_sum = _chunk_ce_and_z_loss(
+            flat_hidden, weight, flat_targets, z_loss_coefficient,
+        )
+        return ce_sum / num_tokens, z_sum / num_tokens
+
+    total_ce = flat_hidden.new_zeros((), dtype=torch.float32)
+    total_z = flat_hidden.new_zeros((), dtype=torch.float32)
+    use_ckpt = torch.is_grad_enabled()
+    for start in range(0, num_tokens, chunk_size):
+        end = min(start + chunk_size, num_tokens)
+        h_chunk = flat_hidden[start:end]
+        t_chunk = flat_targets[start:end]
+        if use_ckpt:
+            ce_sum, z_sum = checkpoint(
+                _chunk_ce_and_z_loss,
+                h_chunk,
+                weight,
+                t_chunk,
+                z_loss_coefficient,
+                use_reentrant=False,
+            )
+        else:
+            ce_sum, z_sum = _chunk_ce_and_z_loss(
+                h_chunk, weight, t_chunk, z_loss_coefficient,
+            )
+        total_ce = total_ce + ce_sum
+        total_z = total_z + z_sum
+    return total_ce / num_tokens, total_z / num_tokens
+
+
+def _compute_loss_tensors(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    targets: torch.Tensor,
+    z_loss_coefficient: float,
+    grad_accum_steps: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    loss, z_loss = _chunked_linear_cross_entropy(
+        hidden,
+        weight,
+        targets,
+        z_loss_coefficient=z_loss_coefficient,
+    )
+    if z_loss_coefficient:
+        objective = loss + z_loss_coefficient * z_loss
+    else:
+        objective = loss
+    detached_objective = objective.detach()
+    nonfinite = (~torch.isfinite(detached_objective)).to(dtype=torch.float64)
+    return objective / grad_accum_steps, loss.detach(), detached_objective, z_loss.detach(), nonfinite
 
 
 def _known_settings(value: Any) -> Any:
@@ -83,23 +166,26 @@ def _matches_training_signature(saved: Any, config: PretrainingConfig) -> bool:
                     **optimizer["adamw"],
                     "decay_embeddings": False,
                 }
-            if isinstance(optimizer.get("muon"), dict) and "hyperball" not in optimizer["muon"]:
+            if isinstance(optimizer.get("muon"), dict) and "hyperball" in optimizer["muon"]:
                 updated_optimizer["muon"] = {
-                    **optimizer["muon"],
-                    "hyperball": False,
+                    name: value
+                    for name, value in optimizer["muon"].items()
+                    if name != "hyperball"
                 }
             saved = {**saved, "optimizer": updated_optimizer}
-    # Refactor checkpoints from the MHA-only branch or pre-residual variants lack newer model defaults.
+    # Refactor checkpoints from older branches may have removed/added model fields.
     if isinstance(saved, dict) and isinstance(saved.get("model"), dict):
         model_patch = dict(saved["model"])
-        for key, default in (
-            ("num_kv_heads", 0),
-            ("residual_kind", "standard"),
-            ("attnres_blocks", 6),
-            ("mhc_streams", 4),
-            ("mhc_sinkhorn_iters", 20),
+        model_patch.setdefault("num_kv_heads", 0)
+        for legacy_key in (
+            "canon_layers",
+            "canon_kernel_size",
+            "residual_kind",
+            "attnres_blocks",
+            "mhc_streams",
+            "mhc_sinkhorn_iters",
         ):
-            model_patch.setdefault(key, default)
+            model_patch.pop(legacy_key, None)
         saved = {**saved, "model": model_patch}
     return saved == _training_signature(config)
 
@@ -146,12 +232,14 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
                 self.config,
                 rank=distributed.rank,
                 world_size=distributed.world_size,
+                compact=True,
             )
             self.validation_loader = ValidationDataLoader(
                 self.dataset_dir / self.config.validation_dataset.path,
                 self.config,
                 rank=distributed.rank,
                 world_size=distributed.world_size,
+                compact=True,
             )
             for loader in (self.train_loader, self.validation_loader):
                 vocabulary = loader.dataset.metadata.get("tokenizer", {}).get("vocab_size")
@@ -202,6 +290,17 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
         self._activation_probe_batch: tuple[torch.Tensor, torch.Tensor] | None = None
         self._coord_init_hidden: list[torch.Tensor] | None = None
         self._coord_prev_hidden: list[torch.Tensor] | None = None
+        self._pending_step_stats: list[tuple[int, torch.Tensor, dict[str, float], int]] = []
+        self._flushed_step_metrics: list[tuple[int, dict[str, float]]] = []
+        self._loss_fn = (
+            torch.compile(
+                _compute_loss_tensors,
+                mode=self.config.runtime.compile_mode,
+                dynamic=False,
+            )
+            if self.config.runtime.compile_model
+            else _compute_loss_tensors
+        )
 
         for name, value in self.config.to_dict().items():
             if name not in TrainerConfig.model_fields:
@@ -265,49 +364,143 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
                 signal.signal(signum, handler)
 
     def _diagnostics(self) -> dict[str, float]:
-        groups = {}
+        grad_names: list[str] = []
+        grad_tensors: list[torch.Tensor] = []
         for name, parameter in self.model.named_parameters():
-            if parameter.grad is None:
-                continue
+            if parameter.grad is not None:
+                grad_names.append(name)
+                grad_tensors.append(parameter.grad.detach())
+        parameters = [p.detach() for p in self.model.parameters()]
+        grad_norms_t = list(torch._foreach_norm(grad_tensors)) if grad_tensors else []
+        param_norms_t = list(torch._foreach_norm(parameters)) if parameters else []
+        all_norms = torch.stack([*grad_norms_t, *param_norms_t]).tolist() if (grad_norms_t or param_norms_t) else []
+        n_grads = len(grad_norms_t)
+        grad_norms = all_norms[:n_grads]
+        param_norms = all_norms[n_grads:]
+
+        groups: dict[str, float] = {}
+        for name, norm_val in zip(grad_names, grad_norms):
             group = gradient_group_name(name)
-            squared = parameter.grad.detach().float().norm().square()
-            groups[group] = groups.get(group, 0) + squared
+            squared = norm_val * norm_val
+            groups[group] = groups.get(group, 0.0) + squared
             if group in {"attention_query", "attention_key", "attention_value"}:
-                groups["attention_qkv"] = groups.get("attention_qkv", 0) + squared
+                groups["attention_qkv"] = groups.get("attention_qkv", 0.0) + squared
             if group == "norms":
                 subgroup = norm_subgroup_name(name)
                 if subgroup is not None:
-                    groups[subgroup] = groups.get(subgroup, 0) + squared
-        values = {f"gradient_groups/{name}": value.sqrt().item() for name, value in groups.items()}
-        parameters = list(self.model.parameters())
-        norm = torch.stack([parameter.detach().norm() for parameter in parameters]).norm().item()
-        values["diagnostics/parameter_norm"] = norm
-        values["diagnostics/parameter_rms"] = norm / math.sqrt(sum(p.numel() for p in parameters))
-        values["diagnostics/embedding_norm"] = self.model.embeddings.weight.detach().norm().item()
+                    groups[subgroup] = groups.get(subgroup, 0.0) + squared
+        values = {f"gradient_groups/{name}": math.sqrt(value) for name, value in groups.items()}
+        total_param_norm = math.sqrt(sum(v * v for v in param_norms))
+        emb_idx = next(i for i, p in enumerate(self.model.parameters()) if p is self.model.embeddings.weight)
+        values["diagnostics/parameter_norm"] = total_param_norm
+        values["diagnostics/parameter_rms"] = total_param_norm / math.sqrt(sum(p.numel() for p in parameters))
+        values["diagnostics/embedding_norm"] = param_norms[emb_idx]
         return values
 
     def compute_loss(
-        self, logits: torch.Tensor, *, targets: torch.Tensor, metrics: dict[str, torch.Tensor],
+        self, hidden: torch.Tensor, *, targets: torch.Tensor, metrics: dict[str, torch.Tensor],
     ) -> torch.Tensor:
         """Pretraining objective, scaled for this trainer's accumulation group."""
         training = self.config.training
-        loss = F.cross_entropy(logits.flatten(0, 1), targets.flatten())
-        if training.z_loss_coefficient:
-            z_loss = logits.float().logsumexp(dim=-1).square().mean()
-            objective = loss + training.z_loss_coefficient * z_loss
-        else:
-            with torch.no_grad():
-                z_loss = logits.float().logsumexp(dim=-1).square().mean()
-            objective = loss
-        detached_objective = objective.detach()
-        metrics["loss"] = loss.detach()
-        metrics["objective"] = detached_objective
-        metrics["z_loss"] = z_loss.detach()
-        metrics["nonfinite"] = (~torch.isfinite(detached_objective)).to(dtype=torch.float64)
-        return objective / training.grad_accum_steps
+        scaled_objective, loss, objective, z_loss, nonfinite = self._loss_fn(
+            hidden,
+            self.model.embeddings.weight,
+            targets,
+            training.z_loss_coefficient,
+            training.grad_accum_steps,
+        )
+        metrics["loss"] = loss.clone()
+        metrics["objective"] = objective.clone()
+        metrics["z_loss"] = z_loss.clone()
+        metrics["nonfinite"] = nonfinite.clone()
+        return scaled_objective
 
     def _is_scheduled_diag_step(self, step: int, interval: int) -> bool:
         return bool(interval > 0 and (step == 1 or step == self.total_steps or step % interval == 0))
+
+    def _should_sync_step(self, step: int, *, run_diag: bool, run_eos: bool) -> bool:
+        sync_interval = self.config.logging.sync_interval_steps
+        validate_step = (
+            step % self.config.evaluation.interval_steps == 0
+            or step == self.total_steps
+        )
+        ckpt_interval = self.config.checkpoint.interval_steps
+        checkpoint_step = bool(
+            ckpt_interval and step % ckpt_interval == 0 and step < self.total_steps
+        )
+        throughput_interval = self.config.logging.throughput_interval_steps
+        throughput_step = bool(throughput_interval and step % throughput_interval == 0)
+        return bool(
+            sync_interval <= 1
+            or step == 1
+            or step == self.total_steps
+            or step % sync_interval == 0
+            or run_diag
+            or run_eos
+            or validate_step
+            or checkpoint_step
+            or throughput_step
+            or (not self.distributed.enabled and self._stop_requested)
+        )
+
+    def _flush_pending_step_stats(self) -> list[tuple[int, dict[str, float], float, float]]:
+        """Resolve buffered GPU step stats in one batched collective and host transfer."""
+        if not self._pending_step_stats:
+            return []
+        pending = self._pending_step_stats
+        self._pending_step_stats = []
+        stacked = torch.stack([entry[1] for entry in pending])  # [K, 5]
+        if self.distributed.enabled:
+            with nvtx_range("ddp_metrics_allreduce", enabled=self._nvtx):
+                reduced_4 = self.distributed.all_reduce_sum(stacked[:, :4].contiguous())
+            stacked = torch.cat([reduced_4, stacked[:, 4:5]], dim=1)
+        with nvtx_range("step_stats_sync", enabled=self._nvtx):
+            rows = stacked.tolist()
+
+        training = self.config.training
+        divisor = self.distributed.world_size if self.distributed.enabled else 1
+        resolved: list[tuple[int, dict[str, float], float, float]] = []
+        for (step, _tensor, lr_metrics, tokens_seen), row in zip(pending, rows):
+            loss_sum = row[0] / divisor
+            objective_sum = row[1] / divisor
+            z_loss_sum = row[2] / divisor
+            nonfinite = row[3]
+            gradient_norm = row[4]
+            if nonfinite > 0.0:
+                raise FloatingPointError(f"non-finite training objective at step {step}")
+            if not math.isfinite(gradient_norm):
+                raise RuntimeError(
+                    "The total norm of order 2.0 for gradients from `parameters` is "
+                    "non-finite, so it cannot be clipped."
+                )
+            clipped = gradient_norm > training.max_grad_norm
+            self.clipped_steps += int(clipped)
+            self.train_loss = loss_sum / training.grad_accum_steps
+            step_metrics = dict(lr_metrics)
+            step_metrics.update({
+                "train/loss": self.train_loss,
+                "train/objective": objective_sum / training.grad_accum_steps,
+                "train/z_loss": z_loss_sum / training.grad_accum_steps,
+                "train/z_loss_contribution": training.z_loss_coefficient * z_loss_sum / training.grad_accum_steps,
+                "train/gradient_norm": gradient_norm,
+                "train/clip_fraction": self.clipped_steps / step,
+                "train/gradient_clipped": float(clipped),
+                "train/tokens_seen": tokens_seen,
+            })
+            resolved.append((step, step_metrics, objective_sum, gradient_norm))
+        return resolved
+
+    def _unpack_batch(
+        self, batch: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if isinstance(batch, torch.Tensor):
+            tokens = batch.to(self.device, non_blocking=True).to(dtype=torch.long)
+            return tokens[:, :-1], tokens[:, 1:]
+        inputs, targets = batch
+        return (
+            inputs.to(self.device, non_blocking=True),
+            targets.to(self.device, non_blocking=True),
+        )
 
     def _sample_probe_batch(
         self, batch_size: int, *, rank_offset: int,
@@ -317,7 +510,12 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
         xs: list[torch.Tensor] = []
         ys: list[torch.Tensor] = []
         for index in range(batch_size):
-            x, y = dataset[(rank_offset + index) % n_blocks]
+            item = dataset[(rank_offset + index) % n_blocks]
+            if isinstance(item, torch.Tensor):
+                item_long = item.to(torch.long)
+                x, y = item_long[:-1], item_long[1:]
+            else:
+                x, y = item
             xs.append(x)
             ys.append(y)
         return torch.stack(xs).to(self.device), torch.stack(ys).to(self.device)
@@ -451,9 +649,7 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
             tokens = 0
             for microbatch in range(training.grad_accum_steps):
                 with nvtx_range("data_h2d", enabled=self._nvtx):
-                    inputs, targets = next(iterator)
-                    inputs = inputs.to(self.device, non_blocking=True)
-                    targets = targets.to(self.device, non_blocking=True)
+                    inputs, targets = self._unpack_batch(next(iterator))
                 if run_eos:
                     if training.grad_accum_steps == 1:
                         stashed_batches.append((inputs, targets))
@@ -462,7 +658,7 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
                 loss_metrics: dict[str, torch.Tensor] = {}
                 with nvtx_range("forward_backward", enabled=self._nvtx):
                     self.forward_backward(
-                        inputs, self.compute_loss,
+                        {"x": inputs, "return_hidden": True}, self.compute_loss,
                         loss_kwargs={"targets": targets, "metrics": loss_metrics},
                         sync_gradients=microbatch == training.grad_accum_steps - 1,
                     )
@@ -473,6 +669,7 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
                 tokens += targets.numel()
                 if (
                     self.config.runtime.compile_model
+                    and self.config.runtime.compile_mode in {"reduce-overhead", "max-autotune"}
                     and training.grad_accum_steps > 1
                     and microbatch == 0
                     and not self.distributed.enabled
@@ -483,54 +680,52 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
                         if parameter.grad is not None:
                             parameter.grad = parameter.grad.clone()
 
-            step_stats = torch.stack([
+            step_stats_5 = torch.stack([
                 torch.stack(loss_tensors).to(dtype=torch.float64).sum(),
                 torch.stack(objective_tensors).to(dtype=torch.float64).sum(),
                 torch.stack(z_loss_tensors).to(dtype=torch.float64).sum(),
-                torch.tensor(float(tokens), dtype=torch.float64, device=self.device),
                 torch.stack(nonfinite_tensors).to(dtype=torch.float64).sum(),
+                torch.zeros((), dtype=torch.float64, device=self.device),
             ])
-            if self.distributed.enabled:
-                with nvtx_range("ddp_metrics_allreduce", enabled=self._nvtx):
-                    step_stats = self.distributed.all_reduce_sum(step_stats)
+            tokens_global = tokens * (self.distributed.world_size if self.distributed.enabled else 1)
 
             metrics = self._diagnostics() if (self.distributed.is_main and run_diag) else {}
             with nvtx_range("grad_clip", enabled=self._nvtx):
                 gradient_norm_t = torch.nn.utils.clip_grad_norm_(
                     self.model.parameters(), training.max_grad_norm, error_if_nonfinite=False,
                 )
-            with nvtx_range("step_stats_sync", enabled=self._nvtx):
-                host_stats = torch.cat([
-                    step_stats,
-                    gradient_norm_t.detach().to(device=self.device, dtype=torch.float64).reshape(1),
-                ]).tolist()
+            step_stats_5 = torch.cat([
+                step_stats_5[:4],
+                gradient_norm_t.detach().to(device=self.device, dtype=torch.float64).reshape(1),
+            ])
 
-            divisor = self.distributed.world_size if self.distributed.enabled else 1
-            loss_sum = host_stats[0] / divisor
-            objective_sum = host_stats[1] / divisor
-            z_loss_sum = host_stats[2] / divisor
-            tokens = int(round(host_stats[3]))
-            nonfinite = host_stats[4]
-            gradient_norm = host_stats[5]
-            if nonfinite > 0.0:
-                raise FloatingPointError(f"non-finite training objective at step {self.global_step + 1}")
-            if not math.isfinite(gradient_norm):
-                raise RuntimeError(
-                    "The total norm of order 2.0 for gradients from `parameters` is "
-                    "non-finite, so it cannot be clipped."
-                )
-            unclip_scale = (
-                (gradient_norm + 1e-6) / training.max_grad_norm
-                if gradient_norm > training.max_grad_norm
-                else 1.0
-            )
+            lr_metrics: dict[str, float] = {}
             for name, optimizer in self.optimizer.optimizers.items():
                 for index, group in enumerate(optimizer.param_groups):
-                    metrics[f"learning_rates/{name}/group_{index}"] = group["lr"]
-            metrics["train/learning_rate"] = self.optimizer.optimizers["adamw"].param_groups[0]["lr"]
-            metrics["train/norm_learning_rate"] = self.optimizer.optimizers["adamw"].param_groups[2]["lr"]
+                    lr_metrics[f"learning_rates/{name}/group_{index}"] = group["lr"]
+            lr_metrics["train/learning_rate"] = self.optimizer.optimizers["adamw"].param_groups[0]["lr"]
+            lr_metrics["train/norm_learning_rate"] = self.optimizer.optimizers["adamw"].param_groups[2]["lr"]
             if "muon" in self.optimizer.optimizers:
-                metrics["train/muon_learning_rate"] = self.optimizer.optimizers["muon"].param_groups[0]["lr"]
+                lr_metrics["train/muon_learning_rate"] = self.optimizer.optimizers["muon"].param_groups[0]["lr"]
+
+            self._pending_step_stats.append(
+                (next_step, step_stats_5, lr_metrics, self.tokens_seen + tokens_global)
+            )
+            sync_now = self._should_sync_step(next_step, run_diag=run_diag, run_eos=run_eos)
+            objective_sum = 0.0
+            gradient_norm = 0.0
+            unclip_scale = 1.0
+            if sync_now:
+                resolved = self._flush_pending_step_stats()
+                for past_step, past_metrics, _past_obj, _past_gn in resolved[:-1]:
+                    self._flushed_step_metrics.append((past_step, past_metrics))
+                _curr_step, curr_metrics, objective_sum, gradient_norm = resolved[-1]
+                metrics.update(curr_metrics)
+                unclip_scale = (
+                    (gradient_norm + 1e-6) / training.max_grad_norm
+                    if gradient_norm > training.max_grad_norm
+                    else 1.0
+                )
 
             before_params = (
                 {
@@ -598,14 +793,23 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
                         ))
             if self.distributed.is_main and need_next_prev:
                 assert deltas is not None
+                cache_dtype = torch.bfloat16 if self.device.type == "cuda" else None
                 self._prev_step_cache = {
                     "step": next_step,
                     "grads": {
-                        name: parameter.grad.detach().clone()
+                        name: (
+                            parameter.grad.detach().to(dtype=cache_dtype)
+                            if cache_dtype is not None
+                            else parameter.grad.detach().clone()
+                        )
                         for name, parameter in trainable_named
                         if parameter.grad is not None
                     },
-                    "updates": deltas,
+                    "updates": (
+                        {name: delta.to(dtype=cache_dtype) for name, delta in deltas.items()}
+                        if cache_dtype is not None
+                        else deltas
+                    ),
                 }
             else:
                 self._prev_step_cache = None
@@ -680,24 +884,12 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
                 self.optimizer.step_schedule()
             self.global_step = next_step
             self.next_batch += training.grad_accum_steps
-            self.tokens_seen += tokens
-            self.clipped_steps += int(gradient_norm > training.max_grad_norm)
-            self.train_loss = loss_sum / training.grad_accum_steps
+            self.tokens_seen += tokens_global
             if self.next_batch == self.optimizer_steps_per_epoch * training.grad_accum_steps:
                 self.epoch += 1
                 self.next_batch = 0
                 self._epoch_loader_rng = None
             self._at_update_boundary = True
-            metrics.update({
-                "train/loss": self.train_loss,
-                "train/objective": objective_sum / training.grad_accum_steps,
-                "train/z_loss": z_loss_sum / training.grad_accum_steps,
-                "train/z_loss_contribution": training.z_loss_coefficient * z_loss_sum / training.grad_accum_steps,
-                "train/gradient_norm": gradient_norm,
-                "train/clip_fraction": self.clipped_steps / self.global_step,
-                "train/gradient_clipped": float(gradient_norm > training.max_grad_norm),
-                "train/tokens_seen": self.tokens_seen,
-            })
             return metrics
 
     @torch.no_grad()
@@ -706,7 +898,7 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
         self._assert_update_boundary()
         was_training = self.model.training
         self.model.eval()
-        loss_sum = 0.0
+        loss_sum_t = torch.zeros((), dtype=torch.float64, device=self.device)
         tokens = 0
         steps = self.config.evaluation.steps
         rank, world_size = self.distributed.rank, self.distributed.world_size
@@ -714,18 +906,20 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
         try:
             if rank_steps:
                 iterator = self._iterator(self.validation_loader)
-                for inputs, targets in islice(iterator, rank_steps):
-                    inputs = inputs.to(self.device, non_blocking=True)
-                    targets = targets.to(self.device, non_blocking=True)
+                for batch in islice(iterator, rank_steps):
+                    inputs, targets = self._unpack_batch(batch)
                     # Eager evaluation handles the partial final batch without a
                     # second compiled graph or disturbing training CUDA graphs.
                     with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.device.type == "cuda"):
-                        logits = self.model(inputs)
-                        loss = F.cross_entropy(logits.flatten(0, 1), targets.flatten(), reduction="sum")
-                    loss_sum += loss.item()
+                        hidden = self.model(inputs, return_hidden=True)
+                        batch_loss, _ = _chunked_linear_cross_entropy(
+                            hidden, self.model.embeddings.weight, targets,
+                        )
+                    loss_sum_t = loss_sum_t + batch_loss.detach().to(dtype=torch.float64) * targets.numel()
                     tokens += targets.numel()
         finally:
             self.model.train(was_training)
+        loss_sum = float(loss_sum_t.item())
         if self.distributed.enabled:
             reduced = self.distributed.all_reduce_sum(
                 torch.tensor([loss_sum, float(tokens)], dtype=torch.float64, device=self.device)
@@ -819,65 +1013,83 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
                 if self.device.type == "cuda" and self.global_step < self.total_steps:
                     # Exclude component setup or checkpoint restoration from timing.
                     torch.cuda.synchronize(self.device)
-                while self.global_step < self.total_steps:
-                    if sync_stop_requested():
-                        break
-                    if started is None:
-                        started = time.perf_counter()
-                    if iterator is None:
-                        iterator = self._train_iterator()
-                    next_step = self.global_step + 1
-                    if (
-                        self._profile_window is not None
-                        and not profiler_active
-                        and next_step == self._profile_window[0]
-                    ):
-                        cuda_profiler_start(self.device)
-                        profiler_active = True
-                    metrics = self._update(iterator)
-                    if (
-                        profiler_active
-                        and self._profile_window is not None
-                        and self.global_step >= self._profile_window[1]
-                    ):
-                        cuda_profiler_stop(self.device)
-                        profiler_active = False
-                    if self.next_batch == 0:
-                        iterator = None
-                    if self.device.type == "cuda":
-                        metrics["runtime/cuda_peak_allocated_bytes"] = torch.cuda.max_memory_allocated(self.device)
-                    for name, value in metrics.items():
-                        if math.isfinite(value):
-                            self.writer.add_scalar(name, value, self.global_step)
-                    logger.info("step={}/{} train_loss={:.6f} gradient_norm={:.6f} lr={:.6g}",
-                                self.global_step, self.total_steps, self.train_loss,
-                                metrics["train/gradient_norm"], metrics["train/learning_rate"])
-                    stop_now = sync_stop_requested()
-                    validate = (
-                        self.global_step % self.config.evaluation.interval_steps == 0
-                        or self.global_step == self.total_steps
-                    )
-                    interval = self.config.checkpoint.interval_steps
-                    periodic_checkpoint = bool(
-                        interval
-                        and self.global_step % interval == 0
-                        and self.global_step < self.total_steps
-                    )
-                    if (
-                        self.global_step - window_step >= self.config.logging.throughput_interval_steps
-                        or validate
-                        or periodic_checkpoint
-                        or stop_now
-                    ):
-                        log_throughput()
-                    if validate:
-                        self.validate()
-                        stop_now = sync_stop_requested()
-                    if periodic_checkpoint and not stop_now:
-                        self.save_checkpoint()
-                        last_saved_step = self.global_step
-                    if stop_now:
-                        break
+                if self.global_step < self.total_steps and sync_stop_requested():
+                    pass
+                else:
+                    while self.global_step < self.total_steps:
+                        if started is None:
+                            started = time.perf_counter()
+                        if iterator is None:
+                            iterator = self._train_iterator()
+                        next_step = self.global_step + 1
+                        if (
+                            self._profile_window is not None
+                            and not profiler_active
+                            and next_step == self._profile_window[0]
+                        ):
+                            cuda_profiler_start(self.device)
+                            profiler_active = True
+                        metrics = self._update(iterator)
+                        if (
+                            profiler_active
+                            and self._profile_window is not None
+                            and self.global_step >= self._profile_window[1]
+                        ):
+                            cuda_profiler_stop(self.device)
+                            profiler_active = False
+                        if self.next_batch == 0:
+                            iterator = None
+                        if self._flushed_step_metrics:
+                            for past_step, past_metrics in self._flushed_step_metrics:
+                                for name, value in past_metrics.items():
+                                    if math.isfinite(value):
+                                        self.writer.add_scalar(name, value, past_step)
+                            self._flushed_step_metrics.clear()
+                        if metrics:
+                            if self.device.type == "cuda":
+                                metrics["runtime/cuda_peak_allocated_bytes"] = torch.cuda.max_memory_allocated(self.device)
+                            for name, value in metrics.items():
+                                if math.isfinite(value):
+                                    self.writer.add_scalar(name, value, self.global_step)
+                            logger.info("step={}/{} train_loss={:.6f} gradient_norm={:.6f} lr={:.6g}",
+                                        self.global_step, self.total_steps, self.train_loss,
+                                        metrics["train/gradient_norm"], metrics["train/learning_rate"])
+                        synced_this_step = bool(metrics)
+                        stop_now = (
+                            sync_stop_requested()
+                            if (synced_this_step or not self.distributed.enabled)
+                            else False
+                        )
+                        validate = (
+                            self.global_step % self.config.evaluation.interval_steps == 0
+                            or self.global_step == self.total_steps
+                        )
+                        interval = self.config.checkpoint.interval_steps
+                        periodic_checkpoint = bool(
+                            interval
+                            and self.global_step % interval == 0
+                            and self.global_step < self.total_steps
+                        )
+                        if (
+                            self.global_step - window_step >= self.config.logging.throughput_interval_steps
+                            or validate
+                            or periodic_checkpoint
+                            or stop_now
+                        ):
+                            log_throughput()
+                        if validate:
+                            self.validate()
+                            stop_now = sync_stop_requested()
+                        if periodic_checkpoint and not stop_now:
+                            self.save_checkpoint()
+                            last_saved_step = self.global_step
+                        if stop_now:
+                            if self._pending_step_stats:
+                                for past_step, past_metrics, _, _ in self._flush_pending_step_stats():
+                                    for name, value in past_metrics.items():
+                                        if math.isfinite(value):
+                                            self.writer.add_scalar(name, value, past_step)
+                            break
                 # A stop may arrive between updates rather than during one.
                 log_throughput()
                 if self.global_step == self.total_steps:
@@ -1098,6 +1310,8 @@ class PretrainingTrainer(GenericTrainer[PretrainingConfig]):
         self._hessian_vecs.clear()
         self._coord_prev_hidden = None
         self._coord_init_hidden = None
+        self._pending_step_stats.clear()
+        self._flushed_step_metrics.clear()
         self._at_update_boundary = True
         self._stop_requested = False
         self.train_loader.set_epoch(self.epoch, self.next_batch)

@@ -109,7 +109,7 @@ class FitScalingTests(unittest.TestCase):
     def test_exact_flops_breakdown_isoflops_bootstrap_and_leave_largest_out(self):
         cfg = ModelConfig(
             vocab_size=16384, n_blocks=4, embed_dim=64, attn_heads=4, num_kv_heads=2,
-            ffn_dim=256, seq_len=128, canon_layers=False,
+            ffn_dim=256, seq_len=128,
         )
         bd = fit_scaling.exact_flops_breakdown(cfg)
         self.assertEqual(bd["head_flops_per_token"], 6 * 16384 * 64)

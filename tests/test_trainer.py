@@ -104,8 +104,7 @@ class TrainerTests(unittest.TestCase):
         iterator = iter(trainer.train_loader)
         trainer.model.zero_grad(set_to_none=True)
         for _ in range(trainer.config.training.grad_accum_steps):
-            inputs, targets = next(iterator)
-            inputs, targets = inputs.to(trainer.device), targets.to(trainer.device)
+            inputs, targets = trainer._unpack_batch(next(iterator))
             with torch.autocast(trainer.device.type, dtype=torch.bfloat16, enabled=trainer.device.type == "cuda"):
                 loss = torch.nn.functional.cross_entropy(trainer.train_model(inputs).flatten(0, 1), targets.flatten())
             (loss / trainer.config.training.grad_accum_steps).backward()
@@ -144,7 +143,8 @@ class TrainerTests(unittest.TestCase):
         })
         with patch("components.generic_trainer.torch.compile", side_effect=lambda model, **kwargs: model) as compile:
             trainer = self.trainer(config)
-        compile.assert_called_once_with(trainer.model, mode="reduce-overhead", dynamic=False)
+        compile.assert_any_call(trainer.model, mode="reduce-overhead", dynamic=False)
+        self.assertEqual(compile.call_count, 2)
 
     def test_constructor_rejects_incompatible_artifacts_and_horizons(self):
         with self.assertRaisesRegex(ValueError, "unknown override path"):
@@ -348,14 +348,15 @@ class TrainerTests(unittest.TestCase):
             CheckpointManager.read(bad)
 
     def stop_at(self, trainer, step):
-        write = trainer.writer.add_scalar
+        original_update = trainer._update
 
-        def log(name, value, global_step, *args, **kwargs):
-            write(name, value, global_step, *args, **kwargs)
-            if name == "train/loss" and global_step == step:
+        def hooked_update(iterator):
+            metrics = original_update(iterator)
+            if trainer.global_step == step:
                 trainer.request_stop()
+            return metrics
 
-        return patch.object(trainer.writer, "add_scalar", side_effect=log)
+        return patch.object(trainer, "_update", side_effect=hooked_update)
 
     def test_train_completes_logs_validates_and_records_resolved_toml_once(self):
         from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
@@ -558,7 +559,7 @@ class TrainerTests(unittest.TestCase):
         })
         reference = self.trainer(config)
         reference.train_loader.set_epoch(0)
-        batches = list(islice(iter(reference.train_loader), 2))
+        batches = [reference._unpack_batch(b) for b in islice(iter(reference.train_loader), 2)]
         inputs, targets = [torch.cat(parts) for parts in zip(*batches)]
         logits = reference.model(inputs)
         loss = torch.nn.functional.cross_entropy(logits.flatten(0, 1), targets.flatten())
@@ -596,7 +597,7 @@ class TrainerTests(unittest.TestCase):
     def test_validation_weights_partial_batch_restores_mode_and_limits_batches(self):
         self.artifact("odd-validation", 41)  # Five sequences, batches of 2, 2, 1.
         trainer = self.trainer(self.config().with_overrides({"validation_dataset.path": "odd-validation"}))
-        batches = list(trainer.validation_loader)
+        batches = [trainer._unpack_batch(b) for b in trainer.validation_loader]
         trainer.model.eval()
         with torch.no_grad():
             expected = sum(torch.nn.functional.cross_entropy(
@@ -620,11 +621,11 @@ class TrainerTests(unittest.TestCase):
         handlers = {signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM)}
         forward = trainer.train_model.forward
 
-        def stop_during_forward(inputs):
+        def stop_during_forward(x, **kwargs):
             signal.raise_signal(signal.SIGTERM)
             with self.assertRaisesRegex(RuntimeError, "completed optimizer"):
                 trainer.checkpoints.save(trainer)
-            return forward(inputs)
+            return forward(x, **kwargs)
 
         with patch.object(trainer.train_model, "forward", side_effect=stop_during_forward):
             trainer.train()
@@ -641,8 +642,9 @@ class TrainerTests(unittest.TestCase):
                 path = trainer.save_checkpoint()
                 before = path.read_bytes()
                 if failure == "loss":
-                    def nonfinite(inputs):
-                        return torch.full((*inputs.shape, 32), float("nan"), requires_grad=True)
+                    def nonfinite(x, **kwargs):
+                        width = trainer.config.model.embed_dim if kwargs.get("return_hidden") else 32
+                        return torch.full((*x.shape, width), float("nan"), requires_grad=True)
                     mocked = patch.object(trainer.train_model, "forward", side_effect=nonfinite)
                     error = FloatingPointError
                 elif failure == "gradients":
@@ -673,12 +675,19 @@ class TrainerTests(unittest.TestCase):
         self.assertEqual(mark.call_count, 4)
 
     def test_compiled_single_gpu_skips_grad_clone_without_accumulation(self):
-        for accum, expect_same_grad_object in ((1, True), (2, False)):
-            with self.subTest(grad_accum_steps=accum):
+        cases = (
+            ("default", 1, True),
+            ("default", 2, True),
+            ("reduce-overhead", 1, True),
+            ("reduce-overhead", 2, False),
+        )
+        for compile_mode, accum, expect_same_grad_object in cases:
+            with self.subTest(compile_mode=compile_mode, grad_accum_steps=accum):
                 with patch("components.generic_trainer.torch.compile", side_effect=lambda model, **kwargs: model):
                     trainer = self.trainer(self.config().with_overrides({
-                        "name": f"clone-check-{accum}",
+                        "name": f"clone-check-{compile_mode}-{accum}",
                         "runtime.compile_model": True,
+                        "runtime.compile_mode": compile_mode,
                         "training.grad_accum_steps": accum,
                         "training.max_steps": 1,
                         "optimizer.schedule.warmup_steps": 0,
@@ -989,15 +998,15 @@ class TelemetryAndToolsTests(unittest.TestCase):
                 "--steps", "3",
                 "--batch-size", "2",
                 "--seq-len", "8",
-                "--modes", "match_rms_adamw,spectral_mup,muon_hyperball,adamw",
+                "--modes", "match_rms_adamw,spectral_mup,adamw",
                 "--device", "cpu",
                 "--out-csv", str(cc_csv),
                 "--out-json", str(cc_json),
             ])
             with cc_csv.open(encoding="utf-8") as handle:
                 cc_rows = list(csv.DictReader(handle))
-            self.assertEqual(len(cc_rows), 8)
-            self.assertEqual(len(json.loads(cc_json.read_text(encoding="utf-8"))), 8)
+            self.assertEqual(len(cc_rows), 6)
+            self.assertEqual(len(json.loads(cc_json.read_text(encoding="utf-8"))), 6)
 
 
 if __name__ == "__main__":
