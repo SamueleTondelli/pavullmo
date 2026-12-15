@@ -80,32 +80,19 @@ def _register_residual_hooks(
     *,
     retain_grad: bool = False,
 ) -> list[Any]:
-    residual_kind = getattr(model, "residual_kind", "standard")
-    n_blocks = len(model.layers)
     handles: list[Any] = []
 
-    def _make_hook(idx: int, reduce_streams: bool = False):
+    def _make_hook(idx: int):
         def _hook(_mod: torch.nn.Module, _args: tuple[Any, ...], output: torch.Tensor) -> None:
-            if reduce_streams and output.ndim == 4:
-                tensor = output.mean(dim=-2)
-            else:
-                tensor = output
-            if retain_grad and tensor.requires_grad:
-                tensor.retain_grad()
-            slots[idx] = tensor if retain_grad else tensor.detach()
+            if retain_grad and output.requires_grad:
+                output.retain_grad()
+            slots[idx] = output if retain_grad else output.detach()
 
         return _hook
 
     handles.append(model.embeddings.register_forward_hook(_make_hook(0)))
     for idx, layer in enumerate(model.layers):
-        if residual_kind == "standard":
-            handles.append(layer.register_forward_hook(_make_hook(idx + 1)))
-        elif residual_kind == "mhc":
-            handles.append(model.mhc_ffn_layers[idx].register_forward_hook(_make_hook(idx + 1, reduce_streams=True)))
-    if residual_kind == "block_attnres":
-        for idx in range(1, n_blocks):
-            handles.append(model.attnres_attn_gates[idx].register_forward_hook(_make_hook(idx)))
-        handles.append(model.attnres_final_gate.register_forward_hook(_make_hook(n_blocks)))
+        handles.append(layer.register_forward_hook(_make_hook(idx + 1)))
     return handles
 
 

@@ -105,14 +105,11 @@ def read_base_weights(
             "seq_len": int(hp["SEQ_LEN"]),
             "rope_base": float(hp["ROPE_BASE"]),
             "qk_norm": bool(hp.get("QK_NORM", False)),
+            "peri_ln": bool(hp.get("PERI_LN", False)),
+            "peri_ln_init": str(hp.get("PERI_LN_INIT", "ones")),
             "split_qkv_projections": bool(hp.get("SPLIT_QKV_PROJECTIONS", False)),
-            "canon_layers": bool(hp.get("CANON_LAYERS", False)),
             "attn_bias": bool(hp.get("ATTN_BIAS", False)),
-            "canon_kernel_size": int(hp.get("CANON_KERNEL_SIZE", 4)),
-            "residual_kind": str(hp.get("RESIDUAL_KIND", "standard")),
-            "attnres_blocks": int(hp.get("ATTNRES_BLOCKS", 6)),
-            "mhc_streams": int(hp.get("MHC_STREAMS", 4)),
-            "mhc_sinkhorn_iters": int(hp.get("MHC_SINKHORN_ITERS", 20)),
+            "ffn_bias": bool(hp.get("FFN_BIAS", True)),
         }
         saved_model = ModelConfig.from_dict(raw)
 
@@ -122,7 +119,7 @@ def read_base_weights(
         return str(base_path), weights  # Legacy SFT weights without metadata.
 
     # Check head layout and other behavior that tensor shapes alone cannot verify.
-    allowed = {"dropout", "initialization", "initialization_std"}
+    allowed = {"dropout", "initialization", "initialization_std", "peri_ln_init"}
     if allow_context_change:
         allowed.update({"seq_len", "rope_base", "rope_scaling"})
 
@@ -141,9 +138,34 @@ def read_base_weights(
 def matches_training_signature(saved: Any, expected: dict[str, Any]) -> bool:
     """Backfill newly added default config fields when checking older checkpoints."""
     if isinstance(saved, dict):
-        if isinstance(saved.get("model"), dict) and "rope_scaling" not in saved["model"]:
-            model = {**saved["model"], "rope_scaling": RoPEScalingConfig().to_dict()}
-            saved = {**saved, "model": model}
+        if isinstance(saved.get("model"), dict):
+            model = dict(saved["model"])
+            model.setdefault("num_kv_heads", 0)
+            model.setdefault("peri_ln", False)
+            model.setdefault("peri_ln_init", "ones")
+            model.setdefault("ffn_bias", True)
+            if "rope_scaling" not in model:
+                model["rope_scaling"] = RoPEScalingConfig().to_dict()
+            for legacy_key in (
+                "canon_layers",
+                "canon_kernel_size",
+                "residual_kind",
+                "attnres_blocks",
+                "mhc_streams",
+                "mhc_sinkhorn_iters",
+            ):
+                model.pop(legacy_key, None)
+            if model != saved["model"]:
+                saved = {**saved, "model": model}
+        if isinstance(saved.get("optimizer"), dict):
+            optimizer = dict(saved["optimizer"])
+            if isinstance(optimizer.get("muon"), dict) and "hyperball" in optimizer["muon"]:
+                optimizer["muon"] = {
+                    name: value
+                    for name, value in optimizer["muon"].items()
+                    if name != "hyperball"
+                }
+                saved = {**saved, "optimizer": optimizer}
         if isinstance(saved.get("training"), dict):
             training = dict(saved["training"])
             training.setdefault("intra_doc_masking", False)

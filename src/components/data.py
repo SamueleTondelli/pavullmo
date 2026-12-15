@@ -86,12 +86,19 @@ class ValidationBatchSampler(Sampler[list[int]]):
             yield list(range(start, min(start + self.batch_size, self.dataset_size)))
 
 
-class TokenBlockDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
+class TokenBlockDataset(Dataset[Any]):
     """Non-overlapping next-token blocks over sharded uint16 token data."""
 
-    def __init__(self, artifact_dir: Path, sequence_length: int) -> None:
+    def __init__(
+        self,
+        artifact_dir: Path,
+        sequence_length: int,
+        *,
+        compact: bool = False,
+    ) -> None:
         if sequence_length <= 0:
             raise ValueError("sequence_length must be positive")
+        self.compact = compact
 
         metadata_path = artifact_dir / "metadata.json"
         if not metadata_path.is_file():
@@ -208,7 +215,7 @@ class TokenBlockDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
             self._mapped_shards[index] = shard
         return shard
 
-    def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor]:
+    def __getitem__(self, index: int) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         if index < 0:
             index += self.block_count
         if index < 0 or index >= self.block_count:
@@ -231,7 +238,10 @@ class TokenBlockDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
             remaining -= take
             shard_index += 1
 
-        tokens = (pieces[0] if len(pieces) == 1 else torch.cat(pieces)).to(torch.long)
+        raw = pieces[0] if len(pieces) == 1 else torch.cat(pieces)
+        if self.compact:
+            return raw.clone() if len(pieces) == 1 else raw
+        tokens = raw.to(torch.long)
         return tokens[:-1], tokens[1:]
 
 
@@ -249,7 +259,7 @@ def _loader_options(config: PretrainingConfig, generator: torch.Generator) -> di
     return options
 
 
-class TrainDataLoader(DataLoader[tuple[torch.Tensor, torch.Tensor]]):
+class TrainDataLoader(DataLoader[Any]):
     """Shuffled full batches with a reproducible, explicit consumed-batch cursor."""
 
     def __init__(
@@ -259,8 +269,11 @@ class TrainDataLoader(DataLoader[tuple[torch.Tensor, torch.Tensor]]):
         *,
         rank: int = 0,
         world_size: int = 1,
+        compact: bool = False,
     ):
-        dataset = TokenBlockDataset(Path(dataset_path).expanduser(), config.model.seq_len)
+        dataset = TokenBlockDataset(
+            Path(dataset_path).expanduser(), config.model.seq_len, compact=compact,
+        )
         if dataset.evaluation_starts is not None:
             raise ValueError("the fixed validation sample must not be used as training data")
         if len(dataset) < config.training.batch_size * world_size * config.training.grad_accum_steps:
@@ -283,7 +296,7 @@ class TrainDataLoader(DataLoader[tuple[torch.Tensor, torch.Tensor]]):
         self.batch_sampler.set_epoch(epoch, start_batch)
 
 
-class ValidationDataLoader(DataLoader[tuple[torch.Tensor, torch.Tensor]]):
+class ValidationDataLoader(DataLoader[Any]):
     """Ordered validation batches, including the final partial batch."""
 
     def __init__(
@@ -293,8 +306,11 @@ class ValidationDataLoader(DataLoader[tuple[torch.Tensor, torch.Tensor]]):
         *,
         rank: int = 0,
         world_size: int = 1,
+        compact: bool = False,
     ):
-        dataset = TokenBlockDataset(Path(dataset_path).expanduser(), config.model.seq_len)
+        dataset = TokenBlockDataset(
+            Path(dataset_path).expanduser(), config.model.seq_len, compact=compact,
+        )
         if dataset.evaluation_starts is not None:
             required_batches = (len(dataset) + config.training.batch_size - 1) // config.training.batch_size
             if config.evaluation.steps < required_batches:

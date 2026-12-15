@@ -20,10 +20,10 @@ import torch
 import torch.multiprocessing as mp
 from pydantic import ValidationError
 
-from components import SFTCollator, SFTDataset, SFTTrainer
-from config import ConfigSFT, SFTConfig, SFTEvaluationConfig
+from components import PretrainingTrainer, SFTCollator, SFTDataset, SFTTrainer
+from config import ConfigSFT, PretrainingConfig, SFTConfig, SFTEvaluationConfig
 from model import DecoderTransformer
-from pavullmo import sft_trainer
+from pavullmo import generate, sft_trainer
 
 _SFT_DATASET_DIR = Path(__file__).resolve().parents[1] / "src" / "dataset" / "sft-dataset"
 if str(_SFT_DATASET_DIR) not in sys.path:
@@ -773,6 +773,189 @@ class SFTTrainerTests(unittest.TestCase):
             zero_trainer._update(iter([empty_batch]))
         torch.testing.assert_close(zero_trainer.model.embeddings.weight, before_weight)
         self.assertEqual(zero_trainer.global_step, 0)
+
+    def test_periln_pretrain_to_yarn_midtrain_to_sft_roundtrip(self):
+        # Build tiny flat token artifacts for PretrainingTrainer (1K -> 4K scaled down to 8 -> 16).
+        def write_token_artifact(name: str, tokens: list[int]) -> Path:
+            art_dir = self.root / "datasets" / name
+            art_dir.mkdir(parents=True, exist_ok=True)
+            raw = struct.pack(f"<{len(tokens)}H", *tokens)
+            (art_dir / "tokens-00000.bin").write_bytes(raw)
+            meta = {
+                "format_version": 1,
+                "split": name,
+                "token_count": len(tokens),
+                "storage": {
+                    "dtype": "uint16",
+                    "endianness": "little",
+                    "layout": "flat_token_stream",
+                    "shard_token_limit": 10000,
+                },
+                "tokenizer": {
+                    "file": "synthetic.model",
+                    "sha256": "sft-tok-sha256",
+                    "vocab_size": 32,
+                    "special_token_ids": {
+                        "unk": 0, "bos": 1, "eos": 2, "pad": 3,
+                        "system": 4, "user": 5, "assistant": 6,
+                    },
+                },
+                "shards": [{
+                    "file": "tokens-00000.bin",
+                    "tokens": len(tokens),
+                    "bytes": len(raw),
+                    "sha256": hashlib.sha256(raw).hexdigest(),
+                }],
+            }
+            (art_dir / "metadata.json").write_text(json.dumps(meta), encoding="utf-8")
+            return art_dir
+
+        # Packed blocks containing multiple BOS/EOS docs and trailing PAD tokens.
+        packed = ([1, 7, 8, 9, 2, 1, 10, 11, 12, 13, 2, 1, 14, 15, 2, 3] * 16) + [3]
+        write_token_artifact("pretrain_train", packed)
+        write_token_artifact("pretrain_val", packed)
+
+        # Stage 1: No-decay Peri-LN pretraining (matching 261215_pretrain_nodecay architecture).
+        pre_cfg = PretrainingConfig.from_dict({
+            "name": "pretrain_nodecay_tiny",
+            "train_dataset": {"path": "pretrain_train"},
+            "validation_dataset": {"path": "pretrain_val"},
+            "model": {
+                "vocab_size": 32,
+                "n_blocks": 1,
+                "embed_dim": 16,
+                "attn_heads": 4,
+                "num_kv_heads": 2,
+                "ffn_dim": 32,
+                "seq_len": 8,
+                "dropout": 0.0,
+                "rope_base": 10000.0,
+                "initialization": "gpt_scaled",
+                "qk_norm": True,
+                "peri_ln": True,
+                "peri_ln_init": "gpt_scaled",
+                "split_qkv_projections": True,
+                "attn_bias": False,
+                "ffn_bias": False,
+            },
+            "optimizer": {
+                "kind": "muon_adamw",
+                "lr": 6e-3,
+                "norm_lr_multiplier": 1.0,
+                "adamw": {"weight_decay": 0.0, "fused": False},
+                "muon": {"lr_multiplier": 2.0, "weight_decay": 0.05},
+                "schedule": {"kind": "wsd", "min_lr": 0.0, "warmup_steps": 1, "decay_fraction": 0.0},
+            },
+            "training": {
+                "batch_size": 2,
+                "grad_accum_steps": 1,
+                "epochs": 1,
+                "max_steps": 2,
+                "z_loss_coefficient": 1e-4,
+                "seed": 42,
+            },
+            "evaluation": {"interval_steps": 2, "steps": 2},
+            "runtime": {
+                "dataset_dir": str(self.root / "datasets"),
+                "output_dir": str(self.root / "runs"),
+                "runs_csv": str(self.root / "pretrain_runs.csv"),
+                "num_workers": 0,
+                "pin_memory": False,
+                "compile_model": False,
+            },
+            "logging": {"console": False, "diagnostics_interval": 2},
+            "checkpoint": {"interval_steps": 0, "keep_last": 1, "save_training_state": True},
+            "distributed": {"strategy": "none"},
+        })
+        with PretrainingTrainer(pre_cfg) as pre_trainer:
+            pre_trainer.train()
+            pre_run_dir = pre_trainer.run_dir
+
+        # Stage 2: YaRN 2x context-extension midtraining with intra-doc masking + weights-only save.
+        mid_cfg = pre_cfg.with_overrides({
+            "name": "midtrain_yarn_tiny",
+            "init.base_checkpoint": str(pre_run_dir),
+            "model.seq_len": 16,
+            "model.rope_scaling.kind": "yarn",
+            "model.rope_scaling.original_seq_len": 8,
+            "optimizer.lr": 4e-3,
+            "optimizer.schedule.warmup_steps": 1,
+            "optimizer.schedule.decay_fraction": 0.5,
+            "training.intra_doc_masking": True,
+            "training.ignore_pad_tokens": True,
+            "checkpoint.save_training_state": False,
+        })
+        with PretrainingTrainer(mid_cfg) as mid_trainer:
+            mid_trainer.train()
+            mid_run_dir = mid_trainer.run_dir
+            mid_state = {k: v.detach().clone() for k, v in mid_trainer.model.state_dict().items()}
+        self.assertIn("layers.0.post_attn_norm.weight", mid_state)
+        self.assertIn("layers.0.post_ffn_norm.weight", mid_state)
+        self.assertNotIn("layers.0.ffn.w1.bias", mid_state)
+
+        # Stage 3: SFT directly from the weights-only midtrain run directory.
+        # Leave model.peri_ln_init at default "ones" to verify init-only settings do not block load.
+        sft_base_dict = _sft_config_dict(
+            self.root,
+            name="sft_from_midtrain",
+            batch_size=2,
+            grad_accum_steps=1,
+            epochs=2,
+            max_steps=4,
+            dropout=0.1,
+            base_checkpoint=str(mid_run_dir),
+        )
+        sft_base_dict["model"].update({
+            "num_kv_heads": 2,
+            "qk_norm": True,
+            "peri_ln": True,
+            "split_qkv_projections": True,
+            "ffn_bias": False,
+            "rope_scaling": {"kind": "yarn", "original_seq_len": 8},
+        })
+        sft_base_dict["checkpoint"]["interval_steps"] = 2
+
+        # Missing peri_ln or mismatched ffn_bias must still be rejected loudly.
+        bad_peri = copy.deepcopy(sft_base_dict)
+        bad_peri["name"] = "sft_bad_periln"
+        bad_peri["model"]["peri_ln"] = False
+        with self.assertRaisesRegex(ValueError, "peri_ln"):
+            SFTTrainer(ConfigSFT.from_dict(bad_peri))
+
+        bad_bias = copy.deepcopy(sft_base_dict)
+        bad_bias["name"] = "sft_bad_ffnbias"
+        bad_bias["model"]["ffn_bias"] = True
+        with self.assertRaisesRegex(ValueError, "ffn_bias"):
+            SFTTrainer(ConfigSFT.from_dict(bad_bias))
+
+        # Valid SFT loads exact midtrain weights, trains, evaluates, checkpoints, and resumes cleanly.
+        sft_cfg = ConfigSFT.from_dict(sft_base_dict)
+        with SFTTrainer(sft_cfg) as trainer:
+            for key, tensor in mid_state.items():
+                torch.testing.assert_close(trainer.model.state_dict()[key], tensor)
+            trainer.train()
+            self.assertEqual(trainer.global_step, 4)
+            self.assertIsNotNone(trainer.train_loss)
+            self.assertIsNotNone(trainer.validation_loss)
+            self.assertIsNotNone(trainer.test_loss)
+            sft_run_dir = trainer.run_dir
+            ckpt_step2 = sft_run_dir / "checkpoints" / "step_00000002.pt"
+            final_state = {k: v.detach().clone() for k, v in trainer.model.state_dict().items()}
+
+        # Resume from mid-SFT checkpoint and verify identical final weights.
+        with SFTTrainer.from_checkpoint(ckpt_step2, overrides={"name": "sft_from_midtrain_resume"}) as resumed:
+            resumed.train()
+            self.assertEqual(resumed.global_step, 4)
+            for key, tensor in final_state.items():
+                torch.testing.assert_close(resumed.model.state_dict()[key], tensor)
+
+        # Inference loader must load both the midtrain and final SFT checkpoints cleanly.
+        for run_dir in (mid_run_dir, sft_run_dir):
+            loaded, vocab_size, seq_len = generate.load_model(run_dir, torch.device("cpu"))
+            self.assertEqual(vocab_size, 32)
+            self.assertEqual(seq_len, 16)
+            logits = loaded(torch.tensor([[1, 7, 8, 9]], dtype=torch.long))
+            self.assertEqual(tuple(logits.shape), (1, 4, 32))
 
 
 @unittest.skipUnless(

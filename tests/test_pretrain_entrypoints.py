@@ -112,7 +112,6 @@ class OverrideTests(unittest.TestCase):
                  config.model.num_kv_heads, config.model.ffn_dim),
                 expected,
             )
-            self.assertFalse(config.model.canon_layers)
         for size, lr, adam_decay, muon_lr, muon_decay, beta2, decay in (
             ("10m", 0.0024, 0.05, 0.5, 0.05, 0.99, 0.4),
             ("20m", 0.0023, 0.1, 0.5, 0.1, 0.99, 0.4),
@@ -125,7 +124,6 @@ class OverrideTests(unittest.TestCase):
             self.assertEqual(config.model.initialization, "gpt_scaled")
             self.assertTrue(config.model.qk_norm)
             self.assertTrue(config.model.split_qkv_projections)
-            self.assertFalse(config.model.canon_layers)
             self.assertEqual((config.optimizer.lr, config.optimizer.adamw.weight_decay,
                               config.optimizer.muon.lr_multiplier, config.optimizer.muon.weight_decay,
                               config.optimizer.adamw.beta2, config.optimizer.schedule.decay_fraction),
@@ -154,11 +152,10 @@ class OverrideTests(unittest.TestCase):
                 config.model.ffn_dim,
                 config.model.seq_len,
                 config.model.vocab_size,
-                config.model.canon_layers,
                 config.model.qk_norm,
                 config.model.split_qkv_projections,
             ),
-            (18, 768, 6, 3, 6144, 1024, 16384, False, True, True),
+            (18, 768, 6, 3, 6144, 1024, 16384, True, True),
         )
         self.assertEqual(config.optimizer.kind, "muon_adamw")
         self.assertEqual(config.optimizer.lr, 0.0015)
@@ -190,11 +187,10 @@ class OverrideTests(unittest.TestCase):
                 config.model.ffn_dim,
                 config.model.seq_len,
                 config.model.vocab_size,
-                config.model.canon_layers,
                 config.model.qk_norm,
                 config.model.split_qkv_projections,
             ),
-            (18, 768, 6, 3, 6144, 1024, 16384, False, True, True),
+            (18, 768, 6, 3, 6144, 1024, 16384, True, True),
         )
         self.assertEqual(config.optimizer.kind, "muon_adamw")
         self.assertEqual(config.optimizer.lr, 0.004)
@@ -248,7 +244,6 @@ class OverrideTests(unittest.TestCase):
             self.assertEqual(cfg.model.attn_heads, 2 * cfg.model.num_kv_heads)
             self.assertTrue(cfg.model.qk_norm)
             self.assertTrue(cfg.model.split_qkv_projections)
-            self.assertFalse(cfg.model.canon_layers)
             self.assertEqual(cfg.distributed.strategy, "ddp")
             m = DecoderTransformer(cfg.model)
             tot = sum(p.numel() for p in m.parameters())

@@ -31,8 +31,10 @@ done
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/common.sh"
 SBATCH_SCRIPT="$REPO_DIR/scripts/curiosity/validate_10b.sbatch"
-LOG_DIR="${LOG_DIR:-$HOME/logs/slurm}"
+resolve_log_dir
 RUNS_STR="${RUNS:-baseline_4e-3 tscaled_1.2e-2 fixed_1.2e-2 muonh_1.2e-2}"
 WALLTIME="${SLURM_TIME:-02:00:00}"
 

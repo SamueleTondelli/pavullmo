@@ -37,7 +37,12 @@ def norm_subgroup_name(parameter_name: str) -> str | None:
     """Split RMSNorm parameters into qk_norm, block_norm, or final_norm."""
     if ".q_norm." in parameter_name or ".k_norm." in parameter_name:
         return "qk_norm"
-    if ".attn_norm." in parameter_name or ".ffn_norm." in parameter_name:
+    if (
+        ".attn_norm." in parameter_name
+        or ".ffn_norm." in parameter_name
+        or ".post_attn_norm." in parameter_name
+        or ".post_ffn_norm." in parameter_name
+    ):
         return "block_norm"
     if parameter_name == "norm.weight":
         return "final_norm"
@@ -185,16 +190,16 @@ def compute_update_diagnostics(
     for name, parameter in named_parameters:
         if not parameter.requires_grad or name not in before_params or name not in deltas:
             continue
-        w64 = before_params[name].detach().reshape(-1).double()
-        d64 = deltas[name].detach().reshape(-1).double()
-        numel = w64.numel()
-        w_sq = torch.dot(w64, w64)
-        d_sq = torch.dot(d64, d64)
-        w_dot_d = torch.dot(w64, d64)
+        w32 = before_params[name].detach().reshape(-1).float()
+        d32 = deltas[name].detach().reshape(-1).float()
+        numel = w32.numel()
+        w_sq = torch.dot(w32, w32)
+        d_sq = torch.dot(d32, d32)
+        w_dot_d = torch.dot(w32, d32)
         if parameter.grad is not None:
-            g64 = parameter.grad.detach().reshape(-1).double()
-            g_sq = torch.dot(g64, g64)
-            g_dot_d = torch.dot(g64, d64)
+            g32 = parameter.grad.detach().reshape(-1).float()
+            g_sq = torch.dot(g32, g32)
+            g_dot_d = torch.dot(g32, d32)
         else:
             zero = w_sq.new_zeros(())
             g_sq = zero
@@ -272,15 +277,15 @@ def compute_momentum_diagnostics(
                 state = muon_opt.state.get(p)
                 if not state or "momentum_buffer" not in state or p.grad is None:
                     continue
-                buf64 = state["momentum_buffer"].detach().reshape(-1).double()
-                g64 = p.grad.detach().reshape(-1).double()
-                u64 = torch.lerp(g64, buf64, momentum) if nesterov else buf64
+                buf32 = state["momentum_buffer"].detach().reshape(-1).float()
+                g32 = p.grad.detach().reshape(-1).float()
+                u32 = torch.lerp(g32, buf32, momentum) if nesterov else buf32
 
-                g_sq = torch.dot(g64, g64)
-                m_sq = torch.dot(buf64, buf64)
-                u_sq = torch.dot(u64, u64)
-                g_dot_m = torch.dot(g64, buf64)
-                g_dot_u = torch.dot(g64, u64)
+                g_sq = torch.dot(g32, g32)
+                m_sq = torch.dot(buf32, buf32)
+                u_sq = torch.dot(u32, u32)
+                g_dot_m = torch.dot(g32, buf32)
+                g_dot_u = torch.dot(g32, u32)
 
                 buckets = ["momentum/muon"]
                 for grp in parameter_functional_groups(param_names[id(p)]):
@@ -288,7 +293,7 @@ def compute_momentum_diagnostics(
                 for bucket in buckets:
                     table.add(
                         bucket,
-                        count=buf64.numel(),
+                        count=buf32.numel(),
                         g_sq=g_sq,
                         m_sq=m_sq,
                         u_sq=u_sq,
@@ -302,39 +307,37 @@ def compute_momentum_diagnostics(
             beta1, beta2 = group["betas"]
             eps = float(group["eps"])
             lr_val = _as_float(group["lr"])
+            bc_cache: dict[float, tuple[float, float]] = {}
             for p in group["params"]:
                 if optimizer_by_param.get(id(p)) != "adamw":
                     continue
                 state = adamw_opt.state.get(p)
                 if not state or "exp_avg" not in state or "exp_avg_sq" not in state or "step" not in state:
                     continue
-                exp_avg = state["exp_avg"].detach().reshape(-1)
-                exp_avg_sq = state["exp_avg_sq"].detach().reshape(-1)
-                step_raw = state["step"]
-                step_t = (
-                    step_raw.double()
-                    if isinstance(step_raw, torch.Tensor)
-                    else torch.tensor(float(step_raw), dtype=torch.float64, device=exp_avg.device)
-                )
-                bc1 = (1.0 - torch.pow(torch.tensor(beta1, dtype=torch.float64, device=exp_avg.device), step_t)).clamp(min=1e-12)
-                bc2 = (1.0 - torch.pow(torch.tensor(beta2, dtype=torch.float64, device=exp_avg.device), step_t)).clamp(min=1e-12)
+                exp_avg = state["exp_avg"].detach().reshape(-1).float()
+                exp_avg_sq = state["exp_avg_sq"].detach().reshape(-1).float()
+                step_val = _as_float(state["step"])
+                bc = bc_cache.get(step_val)
+                if bc is None:
+                    bc = (max(1.0 - (beta1 ** step_val), 1e-12), max(1.0 - (beta2 ** step_val), 1e-12))
+                    bc_cache[step_val] = bc
+                bc1, bc2 = bc
 
-                v_hat = (exp_avg_sq.float() / bc2.float()).clamp(min=0.0)
+                v_hat = (exp_avg_sq / bc2).clamp(min=0.0)
                 denom = v_hat.sqrt() + eps
                 inv_denom = 1.0 / denom
-                m_hat = exp_avg.float() / bc1.float()
+                m_hat = exp_avg / bc1
                 snr = m_hat * inv_denom
 
-                m64 = exp_avg.double()
-                m_sq = torch.dot(m64, m64)
-                v_hat_sum = v_hat.sum(dtype=torch.float64)
-                inv_denom_sq = inv_denom.square().sum(dtype=torch.float64)
+                m_sq = torch.dot(exp_avg, exp_avg)
+                v_hat_sum = v_hat.sum()
+                inv_denom_sq = inv_denom.square().sum()
                 eff_lr_sq = inv_denom_sq * (lr_val * lr_val)
-                snr_sq = snr.square().sum(dtype=torch.float64)
+                snr_sq = snr.square().sum()
                 if p.grad is not None:
-                    g64 = p.grad.detach().reshape(-1).double()
-                    g_sq = torch.dot(g64, g64)
-                    g_dot_m = torch.dot(g64, m64)
+                    g32 = p.grad.detach().reshape(-1).float()
+                    g_sq = torch.dot(g32, g32)
+                    g_dot_m = torch.dot(g32, exp_avg)
                 else:
                     zero = m_sq.new_zeros(())
                     g_sq = zero
@@ -402,21 +405,21 @@ def compute_consecutive_cosines(
             continue
 
         device = curr_updates[name].device if has_updates else curr_grads[name].device
-        zero = torch.zeros((), dtype=torch.float64, device=device)
+        zero = torch.zeros((), dtype=torch.float32, device=device)
         if has_grads:
-            pg64 = prev_grads[name].detach().reshape(-1).double()
-            cg64 = curr_grads[name].detach().reshape(-1).double()
-            pg_sq = torch.dot(pg64, pg64)
-            cg_sq = torch.dot(cg64, cg64)
-            g_dot = torch.dot(pg64, cg64)
+            pg32 = prev_grads[name].detach().reshape(-1).float()
+            cg32 = curr_grads[name].detach().reshape(-1).float()
+            pg_sq = torch.dot(pg32, pg32)
+            cg_sq = torch.dot(cg32, cg32)
+            g_dot = torch.dot(pg32, cg32)
         else:
             pg_sq = cg_sq = g_dot = zero
         if has_updates:
-            pu64 = prev_updates[name].detach().reshape(-1).double()
-            cu64 = curr_updates[name].detach().reshape(-1).double()
-            pu_sq = torch.dot(pu64, pu64)
-            cu_sq = torch.dot(cu64, cu64)
-            u_dot = torch.dot(pu64, cu64)
+            pu32 = prev_updates[name].detach().reshape(-1).float()
+            cu32 = curr_updates[name].detach().reshape(-1).float()
+            pu_sq = torch.dot(pu32, pu32)
+            cu_sq = torch.dot(cu32, cu32)
+            u_dot = torch.dot(pu32, cu32)
         else:
             pu_sq = cu_sq = u_dot = zero
 
@@ -470,17 +473,17 @@ def compute_directional_eos_metrics(
             continue
         if name not in g_before or name not in g_after or name not in deltas:
             continue
-        gb64 = g_before[name].detach().reshape(-1).double()
-        ga64 = g_after[name].detach().reshape(-1).double()
-        d64 = deltas[name].detach().reshape(-1).double()
-        dg64 = ga64 - gb64
+        gb32 = g_before[name].detach().reshape(-1).float()
+        ga32 = g_after[name].detach().reshape(-1).float()
+        d32 = deltas[name].detach().reshape(-1).float()
+        dg32 = ga32 - gb32
 
-        d_sq = torch.dot(d64, d64)
-        gb_sq = torch.dot(gb64, gb64)
-        ga_sq = torch.dot(ga64, ga64)
-        gb_dot_ga = torch.dot(gb64, ga64)
-        gb_dot_d = torch.dot(gb64, d64)
-        dg_dot_d = torch.dot(dg64, d64)
+        d_sq = torch.dot(d32, d32)
+        gb_sq = torch.dot(gb32, gb32)
+        ga_sq = torch.dot(ga32, ga32)
+        gb_dot_ga = torch.dot(gb32, ga32)
+        gb_dot_d = torch.dot(gb32, d32)
+        dg_dot_d = torch.dot(dg32, d32)
 
         buckets = ["eos"]
         opt_name = optimizer_by_param.get(id(parameter))
@@ -564,14 +567,14 @@ def _power_iterate_block(
         u = [torch.randn(p.shape, generator=gen, device=device, dtype=p.dtype) for p in block_orig]
 
     with torch.no_grad():
-        u_norm_t = torch.stack([v.double().square().sum() for v in u]).sum().sqrt()
+        u_norm_t = torch.stack([v.float().square().sum() for v in u]).sum().sqrt()
         u_norm = float(u_norm_t.item())
         if not math.isfinite(u_norm) or u_norm <= 0.0:
             return None
         for v in u:
             v.div_(u_norm)
         theta_norm = float(
-            torch.stack([orig.double().square().sum() for orig in block_orig]).sum().sqrt().item()
+            torch.stack([orig.float().square().sum() for orig in block_orig]).sum().sqrt().item()
         )
 
     rayleigh: float | None = None
@@ -580,7 +583,7 @@ def _power_iterate_block(
             if precond_inv_sqrt is not None:
                 q = [scale * v for scale, v in zip(precond_inv_sqrt, u)]
                 q_norm = float(
-                    torch.stack([vec.double().square().sum() for vec in q]).sum().sqrt().item()
+                    torch.stack([vec.float().square().sum() for vec in q]).sum().sqrt().item()
                 )
             else:
                 q = u
@@ -602,12 +605,9 @@ def _power_iterate_block(
                 if precond_inv_sqrt is not None:
                     hv = precond_inv_sqrt[k] * hv
                 hvp.append(hv)
-            dot_val = float(
-                torch.stack([torch.dot(v.reshape(-1).double(), hv.reshape(-1).double()) for v, hv in zip(u, hvp)]).sum().item()
-            )
-            h_norm = float(
-                torch.stack([hv.double().square().sum() for hv in hvp]).sum().sqrt().item()
-            )
+            dot_t = torch.stack([torch.dot(v.reshape(-1).float(), hv.reshape(-1).float()) for v, hv in zip(u, hvp)]).sum()
+            h_norm_t = torch.stack([hv.float().square().sum() for hv in hvp]).sum().sqrt()
+            dot_val, h_norm = torch.stack([dot_t, h_norm_t]).tolist()
             if not math.isfinite(dot_val) or not math.isfinite(h_norm) or h_norm <= 0.0:
                 break
             rayleigh = dot_val
@@ -722,16 +722,9 @@ def compute_hessian_sharpness(
                             eps_adam = float(group["eps"])
                             group_lr = _as_float(group["lr"])
                             lr_ratio = (group_lr / base_lr) if base_lr > 0.0 else 1.0
-                            step_raw = state["step"]
-                            step_t = (
-                                step_raw.double()
-                                if isinstance(step_raw, torch.Tensor)
-                                else torch.tensor(float(step_raw), dtype=torch.float64, device=device)
-                            )
-                            bc2 = (
-                                1.0 - torch.pow(torch.tensor(beta2, dtype=torch.float64, device=device), step_t)
-                            ).clamp(min=1e-12)
-                            v_hat = (state["exp_avg_sq"].detach().double() / bc2).clamp(min=0.0)
+                            step_val = _as_float(state["step"])
+                            bc2 = max(1.0 - (beta2 ** step_val), 1e-12)
+                            v_hat = (state["exp_avg_sq"].detach().float() / bc2).clamp(min=0.0)
                             precond = v_hat.sqrt() + eps_adam
                             scale = (precond.rsqrt() * math.sqrt(max(lr_ratio, 0.0))).to(dtype=p.dtype)
                             precond_inv_sqrt.append(scale)
@@ -789,7 +782,6 @@ def compute_activation_and_sink_diagnostics(
     if batch_size <= 0 or seq_len <= 0:
         return {}, []
 
-    residual_kind = getattr(model, "residual_kind", "standard")
     n_blocks = len(model.layers)
     hidden_slots: list[torch.Tensor | None] = [None] * (n_blocks + 1)
     attn_inputs: list[torch.Tensor | None] = [None] * n_blocks
@@ -797,20 +789,22 @@ def compute_activation_and_sink_diagnostics(
     ffn_outs: list[torch.Tensor | None] = [None] * n_blocks
     handles: list[Any] = []
 
-    def _capture_hidden(idx: int, reduce_streams: bool = False):
+    def _capture_hidden(idx: int):
         def _hook(_mod: torch.nn.Module, _args: tuple[Any, ...], output: torch.Tensor) -> None:
-            tensor = output.detach()
-            if reduce_streams and tensor.ndim == 4:
-                tensor = tensor.mean(dim=-2)
-            hidden_slots[idx] = tensor
+            hidden_slots[idx] = output.detach()
 
         return _hook
 
-    def _capture_sublayer(in_list: list[torch.Tensor | None] | None, out_list: list[torch.Tensor | None], idx: int):
+    def _capture_sublayer(
+        in_list: list[torch.Tensor | None] | None,
+        out_list: list[torch.Tensor | None] | None,
+        idx: int,
+    ):
         def _hook(_mod: torch.nn.Module, args: tuple[Any, ...], output: torch.Tensor) -> None:
             if in_list is not None and args:
                 in_list[idx] = args[0].detach()
-            out_list[idx] = output.detach()
+            if out_list is not None:
+                out_list[idx] = output.detach()
 
         return _hook
 
@@ -819,16 +813,12 @@ def compute_activation_and_sink_diagnostics(
     try:
         handles.append(model.embeddings.register_forward_hook(_capture_hidden(0)))
         for idx, layer in enumerate(model.layers):
-            handles.append(layer.attn.register_forward_hook(_capture_sublayer(attn_inputs, attn_outs, idx)))
-            handles.append(layer.ffn.register_forward_hook(_capture_sublayer(None, ffn_outs, idx)))
-            if residual_kind == "standard":
-                handles.append(layer.register_forward_hook(_capture_hidden(idx + 1)))
-            elif residual_kind == "mhc":
-                handles.append(model.mhc_ffn_layers[idx].register_forward_hook(_capture_hidden(idx + 1, reduce_streams=True)))
-        if residual_kind == "block_attnres":
-            for idx in range(1, n_blocks):
-                handles.append(model.attnres_attn_gates[idx].register_forward_hook(_capture_hidden(idx)))
-            handles.append(model.attnres_final_gate.register_forward_hook(_capture_hidden(n_blocks)))
+            handles.append(layer.attn.register_forward_hook(_capture_sublayer(attn_inputs, None, idx)))
+            attn_out_mod = getattr(layer, "post_attn_norm", layer.attn)
+            ffn_out_mod = getattr(layer, "post_ffn_norm", layer.ffn)
+            handles.append(attn_out_mod.register_forward_hook(_capture_sublayer(None, attn_outs, idx)))
+            handles.append(ffn_out_mod.register_forward_hook(_capture_sublayer(None, ffn_outs, idx)))
+            handles.append(layer.register_forward_hook(_capture_hidden(idx + 1)))
 
         with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
             logits = model(inputs)

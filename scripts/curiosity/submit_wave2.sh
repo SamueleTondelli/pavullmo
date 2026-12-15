@@ -29,7 +29,9 @@ done
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
-LOG_DIR="${LOG_DIR:-$HOME/logs/slurm}"
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/common.sh"
+resolve_log_dir
 PHASES_STR="${PHASES:-coord_check hyperball}"
 
 read -r -a PHASE_LIST <<< "$PHASES_STR"

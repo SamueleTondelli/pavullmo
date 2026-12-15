@@ -102,6 +102,29 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             "default accommodates the pipeline's document chunks"
         ),
     )
+    parser.add_argument(
+        "--character-coverage",
+        type=float,
+        default=1.0,
+        help=(
+            "SentencePiece character coverage in (0, 1] (default: 1.0; use 0.9995 "
+            "or 0.9999 with byte_fallback=True to avoid rare-Unicode vocab bloat)"
+        ),
+    )
+    parser.add_argument(
+        "--split-digits",
+        action="store_true",
+        help="split all digits into individual single-character tokens",
+    )
+    parser.add_argument(
+        "--preserve-whitespace",
+        action="store_true",
+        help=(
+            "preserve newlines, tabs, and repeated spaces via "
+            "normalization_rule_name='identity', remove_extra_whitespaces=False, "
+            "and allow_whitespace_only_pieces=True"
+        ),
+    )
     return parser.parse_args(argv)
 
 
@@ -336,6 +359,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         )
     if args.max_sentence_length < 4:
         raise ValueError("--max-sentence-length must be at least 4")
+    if not (0.0 < args.character_coverage <= 1.0):
+        raise ValueError("--character-coverage must be in (0, 1]")
     if args.documents_dir is not None and args.parquet_dir is not None:
         raise ValueError("specify at most one of --documents-dir or --parquet-dir")
     if not 0 <= args.val_holdout_permille < 1_000:
@@ -374,25 +399,38 @@ def main(argv: Sequence[str] | None = None) -> None:
         f"Training vocab size {args.vocab_size:,} on {args.byte_budget:,} bytes "
         f"from {source_description}; saving to {tokenizer_prefix}.*"
     )
-    spm.SentencePieceTrainer.train(
-        sentence_iterator=progress_iterator(texts, args.byte_budget, stats),
-        model_prefix=str(tokenizer_prefix),
-        vocab_size=args.vocab_size,
-        model_type="bpe",
-        character_coverage=1.0,
-        byte_fallback=True,
-        unk_id=0,
-        bos_id=1,
-        eos_id=2,
-        pad_id=3,
-        user_defined_symbols=["<system>", "<user>", "<assistant>"],
-        num_threads=args.num_threads,
-        max_sentence_length=args.max_sentence_length,
-    )
+    train_kwargs: dict[str, object] = {
+        "sentence_iterator": progress_iterator(texts, args.byte_budget, stats),
+        "model_prefix": str(tokenizer_prefix),
+        "vocab_size": args.vocab_size,
+        "model_type": "bpe",
+        "character_coverage": args.character_coverage,
+        "byte_fallback": True,
+        "split_digits": args.split_digits,
+        "unk_id": 0,
+        "bos_id": 1,
+        "eos_id": 2,
+        "pad_id": 3,
+        "user_defined_symbols": ["<system>", "<user>", "<assistant>"],
+        "num_threads": args.num_threads,
+        "max_sentence_length": args.max_sentence_length,
+    }
+    if args.preserve_whitespace:
+        train_kwargs.update(
+            {
+                "normalization_rule_name": "identity",
+                "remove_extra_whitespaces": False,
+                "allow_whitespace_only_pieces": True,
+            }
+        )
+    spm.SentencePieceTrainer.train(**train_kwargs)
     metadata = {
         "vocab_size": args.vocab_size,
         "requested_byte_budget": args.byte_budget,
         "max_sentence_length": args.max_sentence_length,
+        "character_coverage": args.character_coverage,
+        "split_digits": args.split_digits,
+        "preserve_whitespace": args.preserve_whitespace,
         "source": source_description,
         "statistics": stats,
     }

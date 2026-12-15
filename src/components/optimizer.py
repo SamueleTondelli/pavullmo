@@ -86,6 +86,35 @@ def _update_momentum_buffers(
     return updates
 
 
+_COMPILED_NS_WIDE = None
+_COMPILED_MUON_UPDATE = None
+
+
+def _run_newton_schulz_wide(
+    xs: torch.Tensor,
+    ns_coefficients: tuple[float, float, float],
+    ns_steps: int,
+    eps: float,
+) -> torch.Tensor:
+    global _COMPILED_NS_WIDE
+    if xs.is_cuda:
+        if _COMPILED_NS_WIDE is None:
+            _COMPILED_NS_WIDE = torch.compile(_batched_newton_schulz_wide, dynamic=True)
+        return _COMPILED_NS_WIDE(xs, ns_coefficients, ns_steps, eps)
+    return _batched_newton_schulz_wide(xs, ns_coefficients, ns_steps, eps)
+
+
+def _muon_bucket_update_impl(
+    params: list[torch.Tensor],
+    ortho: torch.Tensor,
+    decay_scale: float,
+    step_scale: float,
+) -> None:
+    if decay_scale != 1.0:
+        torch._foreach_mul_(params, decay_scale)
+    torch._foreach_add_(params, list(ortho.unbind(0)), alpha=step_scale)
+
+
 def _apply_muon_bucket_update(
     params: list[torch.Tensor],
     ortho_wide: torch.Tensor,
@@ -97,38 +126,16 @@ def _apply_muon_bucket_update(
     adjust_lr_fn: str | None,
 ) -> None:
     """Apply decoupled weight decay and batched orthogonalized updates in-place."""
+    global _COMPILED_MUON_UPDATE
     ortho = ortho_wide.transpose(-2, -1) if tall else ortho_wide
-    if weight_decay != 0.0 and lr != 0.0:
-        torch._foreach_mul_(params, 1.0 - lr * weight_decay)
-    adjusted_lr = _adjust_lr(lr, adjust_lr_fn, shape)
-    torch._foreach_add_(params, list(ortho.unbind(0)), alpha=-adjusted_lr)
-
-
-def _apply_muon_hyperball_bucket_update(
-    params: list[torch.Tensor],
-    ortho_wide: torch.Tensor,
-    *,
-    radii: list[float],
-    tall: bool,
-    lr: float,
-    eps: float,
-) -> None:
-    """Update matrices on a fixed Frobenius sphere of radius R = ||W_0||_F."""
-    if lr == 0.0 or not params:
-        return
-    ortho = ortho_wide.transpose(-2, -1) if tall else ortho_wide
-    ortho_f = ortho.float()
-    u_norms = ortho_f.flatten(1).norm(dim=1).clamp_min(eps)
-    w_f = torch.stack([p.detach().float() for p in params], dim=0)
-    r_vec = torch.tensor(radii, device=w_f.device, dtype=torch.float32)
-    w_new = w_f - (lr * r_vec / u_norms).view(-1, 1, 1) * ortho_f
-    w_new_norms = w_new.flatten(1).norm(dim=1).clamp_min(eps)
-    proj_scale = torch.where(
-        r_vec > 0.0, r_vec / w_new_norms, torch.ones_like(r_vec),
-    ).view(-1, 1, 1)
-    w_proj = (w_new * proj_scale).to(dtype=params[0].dtype)
-    for param, updated in zip(params, w_proj.unbind(0)):
-        param.copy_(updated)
+    decay_scale = 1.0 - lr * weight_decay if (weight_decay != 0.0 and lr != 0.0) else 1.0
+    step_scale = -_adjust_lr(lr, adjust_lr_fn, shape)
+    if params and params[0].is_cuda:
+        if _COMPILED_MUON_UPDATE is None:
+            _COMPILED_MUON_UPDATE = torch.compile(_muon_bucket_update_impl, dynamic=True)
+        _COMPILED_MUON_UPDATE(params, ortho, decay_scale, step_scale)
+    else:
+        _muon_bucket_update_impl(params, ortho, decay_scale, step_scale)
 
 
 class BatchedMuon(torch.optim.Muon):
@@ -152,7 +159,6 @@ class BatchedMuon(torch.optim.Muon):
         eps: float = 1e-7,
         ns_steps: int = 5,
         adjust_lr_fn: str | None = None,
-        hyperball: bool = False,
         *,
         distributed: DistributedContext | None = None,
     ) -> None:
@@ -173,10 +179,8 @@ class BatchedMuon(torch.optim.Muon):
             adjust_lr_fn=base_adjust_lr_fn,
         )
         self.defaults["adjust_lr_fn"] = adjust_lr_fn
-        self.defaults["hyperball"] = bool(hyperball)
         for group in self.param_groups:
             group["adjust_lr_fn"] = adjust_lr_fn
-            group["hyperball"] = bool(hyperball)
         self._distributed = distributed
 
     def _should_shard_ddp(self) -> bool:
@@ -216,21 +220,16 @@ class BatchedMuon(torch.optim.Muon):
         return [(key[0], p_list, u_list) for key, (p_list, u_list) in ordered]
 
     @torch.no_grad()
-    def step(self, closure=None):
-        """Performs a single optimization step."""
-        loss = None
-        if closure is not None:
-            with torch.enable_grad():
-                loss = closure()
-
-        use_ddp_shard = self._should_shard_ddp()
-        rank = self._distributed.rank if (use_ddp_shard and self._distributed is not None) else 0
-        world_size = (
-            self._distributed.world_size
-            if (use_ddp_shard and self._distributed is not None)
-            else 1
-        )
-
+    def start_ddp_step(
+        self,
+    ) -> list[tuple[Any, torch.Tensor, torch.Tensor, int, bool, tuple[int, int], list[torch.Tensor], float, float, str | None]]:
+        """Launch momentum updates, sharded Newton-Schulz, and async all-gathers under DDP."""
+        assert self._distributed is not None
+        rank = self._distributed.rank
+        world_size = self._distributed.world_size
+        pending: list[
+            tuple[Any, torch.Tensor, torch.Tensor, int, bool, tuple[int, int], list[torch.Tensor], float, float, str | None]
+        ] = []
         for group in self.param_groups:
             params_with_grad: list[torch.Tensor] = []
             grads: list[torch.Tensor] = []
@@ -252,12 +251,6 @@ class BatchedMuon(torch.optim.Muon):
             ns_steps = int(group["ns_steps"])
             eps = float(group["eps"])
             adjust_lr_fn = group["adjust_lr_fn"]
-            hyperball = bool(group.get("hyperball", False))
-            if hyperball:
-                for p in params_with_grad:
-                    self.state[p].setdefault(
-                        "hyperball_radius", float(p.detach().float().norm().item()),
-                    )
 
             updates = _update_momentum_buffers(
                 params_with_grad,
@@ -267,38 +260,6 @@ class BatchedMuon(torch.optim.Muon):
                 nesterov=nesterov,
             )
             ordered_buckets = self._sorted_buckets(params_with_grad, updates)
-
-            if not use_ddp_shard:
-                for (rows, cols), bucket_params, bucket_updates in ordered_buckets:
-                    tall = rows > cols
-                    xs = torch.stack(bucket_updates).bfloat16()
-                    if tall:
-                        xs = xs.transpose(-2, -1)
-                    ortho = _batched_newton_schulz_wide(xs, ns_coefficients, ns_steps, eps)
-                    if hyperball:
-                        _apply_muon_hyperball_bucket_update(
-                            bucket_params,
-                            ortho,
-                            radii=[float(self.state[p]["hyperball_radius"]) for p in bucket_params],
-                            tall=tall,
-                            lr=lr,
-                            eps=eps,
-                        )
-                    else:
-                        _apply_muon_bucket_update(
-                            bucket_params,
-                            ortho,
-                            shape=(rows, cols),
-                            tall=tall,
-                            lr=lr,
-                            weight_decay=weight_decay,
-                            adjust_lr_fn=adjust_lr_fn,
-                        )
-                continue
-
-            pending: list[
-                tuple[Any, torch.Tensor, torch.Tensor, int, bool, tuple[int, int], list[torch.Tensor]]
-            ] = []
             for (rows, cols), bucket_params, bucket_updates in ordered_buckets:
                 count = len(bucket_params)
                 per_rank = math.ceil(count / world_size)
@@ -313,7 +274,7 @@ class BatchedMuon(torch.optim.Muon):
                     xs = torch.stack(bucket_updates[start:end]).bfloat16()
                     if tall:
                         xs = xs.transpose(-2, -1)
-                    local_ortho = _batched_newton_schulz_wide(
+                    local_ortho = _run_newton_schulz_wide(
                         xs, ns_coefficients, ns_steps, eps,
                     )
                     if local_count == per_rank:
@@ -340,32 +301,87 @@ class BatchedMuon(torch.optim.Muon):
                 work = dist.all_gather_into_tensor(recv_buf, send_buf, async_op=True)
                 # Keep send_buf referenced alongside work until wait() completes.
                 pending.append(
-                    (work, recv_buf, send_buf, count, tall, (rows, cols), bucket_params)
+                    (work, recv_buf, send_buf, count, tall, (rows, cols), bucket_params, lr, weight_decay, adjust_lr_fn)
                 )
+        return pending
 
-            for work, recv_buf, _send_buf, count, tall, shape, bucket_params in pending:
-                if work is not None:
-                    work.wait()
-                ortho = recv_buf[:count]
-                if hyperball:
-                    _apply_muon_hyperball_bucket_update(
-                        bucket_params,
-                        ortho,
-                        radii=[float(self.state[p]["hyperball_radius"]) for p in bucket_params],
-                        tall=tall,
-                        lr=lr,
-                        eps=eps,
-                    )
-                else:
-                    _apply_muon_bucket_update(
-                        bucket_params,
-                        ortho,
-                        shape=shape,
-                        tall=tall,
-                        lr=lr,
-                        weight_decay=weight_decay,
-                        adjust_lr_fn=adjust_lr_fn,
-                    )
+    @torch.no_grad()
+    def finish_ddp_step(
+        self,
+        pending: list[tuple[Any, torch.Tensor, torch.Tensor, int, bool, tuple[int, int], list[torch.Tensor], float, float, str | None]],
+    ) -> None:
+        """Wait on async all-gathers and apply orthogonalized bucket updates."""
+        for work, recv_buf, _send_buf, count, tall, shape, bucket_params, lr, weight_decay, adjust_lr_fn in pending:
+            if work is not None:
+                work.wait()
+            ortho = recv_buf[:count]
+            _apply_muon_bucket_update(
+                bucket_params,
+                ortho,
+                shape=shape,
+                tall=tall,
+                lr=lr,
+                weight_decay=weight_decay,
+                adjust_lr_fn=adjust_lr_fn,
+            )
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        """Performs a single optimization step."""
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+
+        if self._should_shard_ddp():
+            self.finish_ddp_step(self.start_ddp_step())
+            return loss
+
+        for group in self.param_groups:
+            params_with_grad: list[torch.Tensor] = []
+            grads: list[torch.Tensor] = []
+            muon_momentum_bufs: list[torch.Tensor] = []
+            has_complex = self._init_group(
+                group, params_with_grad, grads, muon_momentum_bufs,
+            )
+            if has_complex:
+                raise ValueError("Complex parameters are not supported")
+            if not params_with_grad:
+                continue
+
+            raw_lr = group["lr"]
+            lr = float(raw_lr.item()) if isinstance(raw_lr, torch.Tensor) else float(raw_lr)
+            weight_decay = float(group["weight_decay"])
+            momentum = float(group["momentum"])
+            nesterov = bool(group["nesterov"])
+            ns_coefficients = tuple(group["ns_coefficients"])
+            ns_steps = int(group["ns_steps"])
+            eps = float(group["eps"])
+            adjust_lr_fn = group["adjust_lr_fn"]
+
+            updates = _update_momentum_buffers(
+                params_with_grad,
+                grads,
+                muon_momentum_bufs,
+                momentum=momentum,
+                nesterov=nesterov,
+            )
+            ordered_buckets = self._sorted_buckets(params_with_grad, updates)
+            for (rows, cols), bucket_params, bucket_updates in ordered_buckets:
+                tall = rows > cols
+                xs = torch.stack(bucket_updates).bfloat16()
+                if tall:
+                    xs = xs.transpose(-2, -1)
+                ortho = _run_newton_schulz_wide(xs, ns_coefficients, ns_steps, eps)
+                _apply_muon_bucket_update(
+                    bucket_params,
+                    ortho,
+                    shape=(rows, cols),
+                    tall=tall,
+                    lr=lr,
+                    weight_decay=weight_decay,
+                    adjust_lr_fn=adjust_lr_fn,
+                )
         return loss
 
 
@@ -405,11 +421,6 @@ class Optimizer:
         }
         if config.kind == "muon_adamw":
             muon = config.muon
-            if muon.hyperball and muon.weight_decay > 0.0:
-                logger.info(
-                    "Muon Hyperball enabled: hypersphere projection (R=||W_0||_F) replaces decoupled Muon weight decay (ignoring optimizer.muon.weight_decay={}).",
-                    muon.weight_decay,
-                )
             self.optimizers["muon"] = BatchedMuon(
                 self.parameter_groups["muon"],
                 lr=config.lr * muon.lr_multiplier,
@@ -417,7 +428,6 @@ class Optimizer:
                 nesterov=muon.nesterov, eps=muon.eps,
                 ns_steps=muon.ns_iters, ns_coefficients=tuple(muon.ns_coefficients),
                 adjust_lr_fn=muon.adjust_lr_fn,
-                hyperball=muon.hyperball,
                 distributed=distributed,
             )
         self.schedulers = {
@@ -449,6 +459,18 @@ class Optimizer:
 
     def step_optimizer(self, *, nvtx: bool = False) -> None:
         """Apply the current gradients to all assigned parameter groups."""
+        muon = self.optimizers.get("muon")
+        if isinstance(muon, BatchedMuon) and muon._should_shard_ddp():
+            with nvtx_range("optimizer/muon_launch", enabled=nvtx):
+                pending = muon.start_ddp_step()
+            for name, optimizer in self.optimizers.items():
+                if name == "muon":
+                    continue
+                with nvtx_range(f"optimizer/{name}", enabled=nvtx):
+                    optimizer.step()
+            with nvtx_range("optimizer/muon_finish", enabled=nvtx):
+                muon.finish_ddp_step(pending)
+            return
         for name, optimizer in self.optimizers.items():
             with nvtx_range(f"optimizer/{name}", enabled=nvtx):
                 optimizer.step()
@@ -479,13 +501,8 @@ def _parameter_groups(
         if not parameter.requires_grad:
             continue
         is_embedding = id(parameter) in embeddings or name == "embeddings.weight"
-        is_residual_ctrl = (
-            "mhc_" in name or ".mhc" in name or "attnres_" in name or ".attnres" in name
-        )
         if id(parameter) in norms or "_norm." in name or name == "norm.weight":
             norm.append(parameter)
-        elif is_residual_ctrl:
-            no_decay.append(parameter)
         elif is_embedding:
             if config.adamw.decay_embeddings:
                 decay.append(parameter)
@@ -519,7 +536,7 @@ def _build_schedule(optimizer: torch.optim.Optimizer, config: OptimizerConfig, t
     schedule = config.schedule
     post_warmup_steps = total_steps - schedule.warmup_steps
     minimum_ratio = schedule.min_lr / config.lr
-    decay_steps = max(1, math.ceil(post_warmup_steps * schedule.decay_fraction))
+    decay_steps = 0 if schedule.decay_fraction == 0.0 else max(1, math.ceil(post_warmup_steps * schedule.decay_fraction))
     stable_steps = post_warmup_steps - decay_steps
 
     def multiplier(step: int) -> float:
@@ -530,6 +547,8 @@ def _build_schedule(optimizer: torch.optim.Optimizer, config: OptimizerConfig, t
             progress = min(max(progress, 0.0), 1.0)
             cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
             return minimum_ratio + (1.0 - minimum_ratio) * cosine
+        if decay_steps == 0:
+            return 1.0
         decay_start = schedule.warmup_steps + stable_steps
         if step < decay_start:
             return 1.0

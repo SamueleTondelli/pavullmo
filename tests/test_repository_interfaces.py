@@ -124,7 +124,6 @@ class RepositoryInterfaceTests(unittest.TestCase):
             dropout=0.0,
             qk_norm=False,
             split_qkv_projections=False,
-            canon_layers=False,
         )
         model = DecoderTransformer(config).eval()
         for prefix in [None, '', 'production_16k']:

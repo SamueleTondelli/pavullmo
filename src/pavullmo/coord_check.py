@@ -42,7 +42,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--dataset", type=Path, help="Optional tokenized training artifact directory")
     parser.add_argument(
         "--modes",
-        default="match_rms_adamw,spectral_mup,muon_hyperball,adamw",
+        default="match_rms_adamw,spectral_mup,adamw",
         help="Comma-separated modes to evaluate",
     )
     parser.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed (default: 42)")
@@ -121,7 +121,7 @@ def _mode_optimizer_config(mode: str, *, args: argparse.Namespace) -> OptimizerC
             kind="muon_adamw",
             lr=args.lr,
             adamw=AdamWConfig(weight_decay=0.0),
-            muon=MuonConfig(lr_multiplier=1.0, weight_decay=args.mwd, adjust_lr_fn="match_rms_adamw", hyperball=False),
+            muon=MuonConfig(lr_multiplier=1.0, weight_decay=args.mwd, adjust_lr_fn="match_rms_adamw"),
             schedule=schedule,
         )
     if mode == "spectral_mup":
@@ -129,15 +129,7 @@ def _mode_optimizer_config(mode: str, *, args: argparse.Namespace) -> OptimizerC
             kind="muon_adamw",
             lr=args.lr,
             adamw=AdamWConfig(weight_decay=0.0),
-            muon=MuonConfig(lr_multiplier=1.0, weight_decay=args.mwd, adjust_lr_fn="spectral_mup", hyperball=False),
-            schedule=schedule,
-        )
-    if mode == "muon_hyperball":
-        return OptimizerConfig(
-            kind="muon_adamw",
-            lr=args.lr,
-            adamw=AdamWConfig(weight_decay=0.0),
-            muon=MuonConfig(lr_multiplier=1.0, weight_decay=0.0, adjust_lr_fn="match_rms_adamw", hyperball=True),
+            muon=MuonConfig(lr_multiplier=1.0, weight_decay=args.mwd, adjust_lr_fn="spectral_mup"),
             schedule=schedule,
         )
     if mode == "adamw":

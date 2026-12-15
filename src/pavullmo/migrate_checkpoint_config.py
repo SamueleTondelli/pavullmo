@@ -62,16 +62,9 @@ def legacy_model_config(
     inferred: dict[str, bool | int] = {
         "split_qkv_projections": any(".attn.q_proj.weight" in name for name in state),
         "qk_norm": any(".attn.q_norm.weight" in name for name in state),
-        "canon_layers": any(".ca.weight" in name for name in state),
         "attn_bias": any(name.endswith((".attn.c_attn.bias", ".attn.q_proj.bias",
                                        ".attn.c_proj.bias")) for name in state),
     }
-    kernels = {value.shape[-1] for name, value in state.items()
-               if name.endswith((".ca.weight", ".attn.cb.weight", ".cc.weight", ".ffn.cd.weight"))}
-    if kernels:
-        if len(kernels) != 1:
-            raise ValueError("checkpoint Canon layers have inconsistent kernel sizes")
-        inferred["canon_kernel_size"] = kernels.pop()
     for name, value in inferred.items():
         if name not in settings:
             settings[name] = value

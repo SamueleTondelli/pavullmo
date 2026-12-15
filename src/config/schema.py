@@ -42,14 +42,11 @@ class ModelConfig(Config):
     initialization: Literal["pytorch_default", "olmo", "gpt_scaled"] = "pytorch_default"
     initialization_std: float = Field(default=0.02, gt=0)
     qk_norm: bool = False
+    peri_ln: bool = False
+    peri_ln_init: Literal["ones", "gpt_scaled"] = "ones"
     split_qkv_projections: bool = False
-    canon_layers: bool = False
     attn_bias: bool = False
-    canon_kernel_size: int = Field(default=4, gt=0)
-    residual_kind: Literal["standard", "block_attnres", "mhc"] = "standard"
-    attnres_blocks: int = Field(default=6, gt=0)
-    mhc_streams: int = Field(default=4, gt=0)
-    mhc_sinkhorn_iters: int = Field(default=20, gt=0)
+    ffn_bias: bool = True
 
     @model_validator(mode="after")
     def validate_heads(self) -> Self:
@@ -87,7 +84,6 @@ class MuonConfig(Config):
     momentum: float = Field(default=0.95, ge=0, lt=1)
     nesterov: bool = True
     adjust_lr_fn: Literal["original", "match_rms_adamw", "spectral_mup"] = "match_rms_adamw"
-    hyperball: bool = False
     eps: float = Field(default=1e-7, gt=0)
     ns_iters: int = Field(default=5, gt=0, lt=100)
     ns_coefficients: list[float] = Field(
@@ -101,7 +97,7 @@ class ScheduleConfig(Config):
     kind: Literal["cosine", "wsd"] = "cosine"
     min_lr: float = Field(default=0.0, ge=0)
     warmup_steps: int = Field(default=10, ge=0)
-    decay_fraction: float = Field(default=0.2, gt=0, le=1)
+    decay_fraction: float = Field(default=0.2, ge=0, le=1)
 
 
 class OptimizerConfig(Config):
@@ -180,6 +176,11 @@ class LoggingConfig(Config):
     tensorboard_flush_secs: int = Field(default=5, gt=0)
     diagnostics_interval: int = Field(default=100, gt=0)
     throughput_interval_steps: int = Field(default=20, gt=0)
+    sync_interval_steps: int = Field(
+        default=4,
+        gt=0,
+        description="Optimizer steps between host-device step-stat syncs (always syncs on step 1, diagnostics, validation, checkpoints, and final step).",
+    )
     eos_probe_interval: int = Field(
         default=0, ge=0, description="Zero disables same-batch directional EoS probe."
     )
