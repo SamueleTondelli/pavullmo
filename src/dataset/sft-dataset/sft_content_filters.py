@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 import re
+import zlib
 
 
 # ---------------------------------------------------------------------------
@@ -577,3 +579,116 @@ def classify_conversation(
         stem_score=stem_score,
         reasons=tuple(reasons),
     )
+
+
+# ---------------------------------------------------------------------------
+# Degenerate repetition-loop detection (synthetic generator collapse)
+# ---------------------------------------------------------------------------
+
+_COMBINING_RUN_RE = re.compile(
+    r"[\u0300-\u036f\u1ab0-\u1aff\u1dc0-\u1dff\u20d0-\u20ff\ufe20-\ufe2f]{8,}"
+)
+_MD_DIVIDER_LINE_RE = re.compile(r"(?m)^[ \t]*[\-=*_~|:\+]{3,120}[ \t]*$")
+_LONG_NONSPACE_RUN_RE = re.compile(r"(\S)\1{99,}")
+_LONG_SPACE_RUN_RE = re.compile(r" {200,}")
+_LONG_UNBROKEN_WORD_RE = re.compile(r"\S{200,}")
+_REP_TOKEN_RE = re.compile(r"\w+|[^\w\s]", re.UNICODE)
+_MARKUP_TOKENS = frozenset({"<", ">", "/", "td", "tr", "th", "li", "p", "div", "span", "br"})
+_BENIGN_RUN_TOKENS = frozenset({"-", "=", "_", "*", "~"})
+_MD_DIVIDER_MARKERS = ("---", "===", "___", "***", "~~~")
+
+
+def _worst_zlib_window(text: str, win_chars: int = 2048) -> tuple[float, str]:
+    n = len(text)
+    if n <= win_chars:
+        raw = text.encode("utf-8")
+        return len(zlib.compress(raw, 1)) / max(1, len(raw)), text
+
+    best_ratio = 1.0
+    best_window = ""
+    for start in range(0, n - win_chars + 1, win_chars):
+        window = text[start : start + win_chars]
+        raw = window.encode("utf-8")
+        ratio = len(zlib.compress(raw, 1)) / len(raw)
+        if ratio < best_ratio:
+            best_ratio = ratio
+            best_window = window
+            if best_ratio < 0.07:
+                return best_ratio, best_window
+
+    tail = text[-win_chars:]
+    raw_tail = tail.encode("utf-8")
+    tail_ratio = len(zlib.compress(raw_tail, 1)) / len(raw_tail)
+    if tail_ratio < best_ratio:
+        return tail_ratio, tail
+    return best_ratio, best_window
+
+
+def detect_repetition_loop(text: str) -> str | None:
+    """Return a reason tag if text exhibits degenerate generation repetition, else None."""
+    if not text.isascii() and _COMBINING_RUN_RE.search(text):
+        return "combining_diacritic_loop"
+    if len(text) < 400:
+        return None
+
+    cleaned = text
+    if any(marker in text for marker in _MD_DIVIDER_MARKERS):
+        cleaned = _MD_DIVIDER_LINE_RE.sub("", text)
+    if len(cleaned) < 400:
+        return None
+
+    if _LONG_NONSPACE_RUN_RE.search(cleaned) or _LONG_SPACE_RUN_RE.search(cleaned):
+        return "long_char_run"
+
+    best_ratio, best_window = _worst_zlib_window(cleaned, win_chars=2048)
+    if best_ratio >= 0.25:
+        return None
+    if best_ratio < 0.07:
+        return "extreme_low_entropy_loop"
+
+    for match in _LONG_UNBROKEN_WORD_RE.finditer(best_window):
+        word_bytes = match.group(0).encode("utf-8")
+        if len(zlib.compress(word_bytes, 1)) / len(word_bytes) < 0.15:
+            return "unbroken_token_loop"
+
+    toks = _REP_TOKEN_RE.findall(best_window)
+    n_toks = len(toks)
+    if n_toks < 60:
+        return None
+
+    max_run = 1
+    cur_run = 1
+    run_tok = toks[0]
+    for prev_tok, cur_tok in zip(toks, toks[1:]):
+        if cur_tok == prev_tok:
+            cur_run += 1
+            if cur_run > max_run:
+                max_run = cur_run
+                run_tok = cur_tok
+        else:
+            cur_run = 1
+    if max_run >= 25 and run_tok not in _BENIGN_RUN_TOKENS:
+        return "token_run_loop"
+
+    grams = Counter(tuple(toks[i : i + 4]) for i in range(n_toks - 3))
+    uniq_4g_ratio = len(grams) / (n_toks - 3)
+    for gram, cnt in grams.most_common(10):
+        if all(tok.lower() in _MARKUP_TOKENS for tok in gram):
+            continue
+        if cnt >= 40:
+            return "ngram_loop"
+        if n_toks >= 120 and uniq_4g_ratio <= 0.15 and cnt >= 12:
+            return "low_diversity_loop"
+        break
+
+    return None
+
+
+def conversation_has_repetition_loop(messages: Sequence[dict[str, str]]) -> str | None:
+    """Inspect all assistant turns in a conversation and return the first loop reason found."""
+    for msg in messages:
+        if msg.get("role") == "assistant":
+            reason = detect_repetition_loop(msg["content"])
+            if reason is not None:
+                return reason
+    return None

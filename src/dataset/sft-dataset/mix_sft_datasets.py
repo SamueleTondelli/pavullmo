@@ -23,6 +23,7 @@ _SFT_DIR = str(Path(__file__).resolve().parent)
 if _SFT_DIR not in sys.path:
     sys.path.insert(0, _SFT_DIR)
 
+import sft_content_filters  # noqa: E402
 import tokenize_sft  # noqa: E402
 
 
@@ -248,6 +249,7 @@ def mix_sft_datasets(
     exclude_domain_patterns: Sequence[tuple[str | None, re.Pattern[str]]] = (),
     exclude_sub_topic_patterns: Sequence[tuple[str | None, re.Pattern[str]]] = (),
     dedup: bool = True,
+    filter_repetition: bool = True,
     shuffle_eval: bool = False,
     seed: int = DEFAULT_SEED,
     overwrite: bool = False,
@@ -295,6 +297,7 @@ def mix_sft_datasets(
     resolved_output.mkdir(parents=True, exist_ok=True)
 
     counts: Counter[str] = Counter()
+    repetition_reasons: Counter[str] = Counter()
     excluded_by_source: dict[str, Counter[str]] = {name: Counter() for name in source_names}
     seen_test_hashes: set[str] = set()
     seen_val_hashes: set[str] = set()
@@ -347,6 +350,15 @@ def mix_sft_datasets(
 
                         ex_id = str(obj.get("id") or f"{name}@{offset}")
                         cleaned_messages = _clean_messages(obj.get("messages"), ex_id)
+                        if filter_repetition:
+                            rep_reason = sft_content_filters.conversation_has_repetition_loop(
+                                cleaned_messages
+                            )
+                            if rep_reason is not None:
+                                counts["excluded_by_repetition_loop"] += 1
+                                repetition_reasons[rep_reason] += 1
+                                excluded_by_source[name]["excluded_by_repetition_loop"] += 1
+                                continue
                         canonical = json.dumps(
                             cleaned_messages, ensure_ascii=False, separators=(",", ":")
                         )
@@ -507,6 +519,8 @@ def mix_sft_datasets(
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "seed": seed,
         "dedup": dedup,
+        "filter_repetition": filter_repetition,
+        "repetition_reasons": dict(sorted(repetition_reasons.items())),
         "shuffle_eval": shuffle_eval,
         "sources": {name: str(path) for name, path in resolved_sources},
         "upsample": {name: upsample_map.get(name, 1.0) for name in source_names},
@@ -531,6 +545,7 @@ def mix_sft_datasets(
     print(
         f"Scanned: {counts['total_scanned']:,} | "
         f"Domain/sub-topic excluded: {counts['excluded_by_domain']:,}/{counts['excluded_by_sub_topic']:,} | "
+        f"Repetition loops removed: {counts['excluded_by_repetition_loop']:,} | "
         f"Dups removed: {counts['duplicates_removed']:,} | "
         f"Cross-split leaks removed: {counts['cross_split_leaks_removed']:,}"
     )
@@ -599,6 +614,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Disable exact canonical message deduplication and cross-split leak checks",
     )
     parser.add_argument(
+        "--no-filter-repetition",
+        action="store_true",
+        help="Disable degenerate assistant repetition-loop filtering",
+    )
+    parser.add_argument(
         "--shuffle-eval",
         action="store_true",
         help="Also shuffle validation and test splits (train is always shuffled)",
@@ -643,6 +663,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         exclude_domain_patterns=excl_domain,
         exclude_sub_topic_patterns=excl_sub,
         dedup=not args.no_dedup,
+        filter_repetition=not args.no_filter_repetition,
         shuffle_eval=args.shuffle_eval,
         seed=args.seed,
         overwrite=args.overwrite,
