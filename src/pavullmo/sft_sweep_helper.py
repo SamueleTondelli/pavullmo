@@ -180,13 +180,16 @@ def _extract_hyperparams(raw_config: str) -> dict[str, Any]:
         return {
             "optimizer": cfg.optimizer.kind,
             "lr": cfg.optimizer.lr,
+            "muon_lr_mult": cfg.optimizer.muon.lr_multiplier,
             "min_lr": cfg.optimizer.schedule.min_lr,
             "schedule": cfg.optimizer.schedule.kind,
+            "decay_fraction": cfg.optimizer.schedule.decay_fraction,
             "batch_size": cfg.training.batch_size,
             "grad_accum": cfg.training.grad_accum_steps,
             "epochs": cfg.training.epochs,
             "weight_decay": wd,
             "dropout": cfg.model.dropout,
+            "z_loss": cfg.training.z_loss_coefficient,
             "seq_len": cfg.model.seq_len,
         }
     except Exception:
@@ -272,8 +275,8 @@ def format_leaderboard(records: Sequence[dict[str, Any]]) -> str:
         return "No completed SFT sweep runs found."
 
     lines = [
-        "| Rank | Experiment | Val Loss | Test Loss | Train Loss | Optimizer | LR | BS x GA | WD | Dropout | Checkpoints |",
-        "|---:|---|---:|---:|---:|---|---:|---:|---:|---:|---|",
+        "| Rank | Experiment | Val Loss | Test Loss | Train Loss | Optimizer | LR | MLR | Sched | BS x GA | WD | Dropout | Ep | Checkpoints |",
+        "|---:|---|---:|---:|---:|---|---:|---:|---|---:|---:|---:|---:|---|",
     ]
     for rank, rec in enumerate(records, start=1):
         hp = rec["hyperparameters"]
@@ -283,14 +286,19 @@ def format_leaderboard(records: Sequence[dict[str, Any]]) -> str:
         opt = str(hp.get("optimizer", "-"))
         lr_val = hp.get("lr")
         lr_s = f"{float(lr_val):.2e}" if lr_val is not None else "-"
+        mlr_val = hp.get("muon_lr_mult")
+        mlr_s = f"{float(mlr_val):g}" if (mlr_val is not None and opt == "muon_adamw") else "-"
+        sched_val = hp.get("schedule")
+        sched_s = str(sched_val) if sched_val is not None else "-"
         bs = hp.get("batch_size", "-")
         ga = hp.get("grad_accum", "-")
         wd = hp.get("weight_decay", "-")
         do = hp.get("dropout", "-")
+        ep = hp.get("epochs", "-")
         ckpts = ", ".join(rec["checkpoints"]) if rec["checkpoints"] else "-"
         lines.append(
             f"| {rank} | {rec['experiment_name']} | {val_s} | {test_s} | {train_s} | "
-            f"{opt} | {lr_s} | {bs}x{ga} | {wd} | {do} | {ckpts} |"
+            f"{opt} | {lr_s} | {mlr_s} | {sched_s} | {bs}x{ga} | {wd} | {do} | {ep} | {ckpts} |"
         )
     return "\n".join(lines)
 

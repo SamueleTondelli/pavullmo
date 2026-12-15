@@ -1,0 +1,17 @@
+# Partial preset for 4K YaRN Peri-LN SFT on Curiosity v2 (8x B300 DDP default, global BS 256).
+# Matches midtrain_final (peri_ln=true, peri_ln_init="gpt_scaled", ffn_bias=false, seq_len=4096 YaRN).
+# Compose with ~/cic-team05/configs/curiosity_sft.toml as --config so team [runtime] paths take precedence.
+
+extends = ["curiosity_300m_sft_4k_config.toml"]
+
+[model]
+peri_ln = true
+peri_ln_init = "gpt_scaled"
+ffn_bias = false
+
+[training]
+batch_size = 32
+grad_accum_steps = 1
+
+[sft]
+allow_context_change = false
