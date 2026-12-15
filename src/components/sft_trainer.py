@@ -301,10 +301,10 @@ class SFTTrainer(GenericTrainer[ConfigSFT]):
         logits: torch.Tensor,
         *,
         labels: torch.Tensor,
-        loss_scale: float,
+        loss_scale: float = 1.0,
         metrics: dict[str, torch.Tensor],
     ) -> torch.Tensor:
-        """Assistant-masked cross-entropy + optional masked z-loss, scaled for global tokens."""
+        """Assistant-masked cross-entropy + optional masked z-loss."""
         training = self.config.training
         flat_logits = logits.flatten(0, 1)
         flat_labels = labels.flatten()
@@ -322,8 +322,9 @@ class SFTTrainer(GenericTrainer[ConfigSFT]):
         metrics["ce_sum"] = ce_sum.detach()
         metrics["objective_sum"] = detached_objective
         metrics["z_loss_sum"] = z_loss_sum.detach()
+        metrics["active_tokens"] = active_mask.sum().detach()
         metrics["nonfinite"] = (~torch.isfinite(detached_objective)).to(dtype=torch.float64)
-        return objective_sum * loss_scale
+        return objective_sum * loss_scale if loss_scale != 1.0 else objective_sum
 
     def _is_scheduled_diag_step(self, step: int, interval: int) -> bool:
         return bool(interval > 0 and (step == 1 or step == self.total_steps or step % interval == 0))
@@ -338,39 +339,18 @@ class SFTTrainer(GenericTrainer[ConfigSFT]):
             next_step = self.global_step + 1
             run_diag = self._is_scheduled_diag_step(next_step, logging_cfg.diagnostics_interval)
 
-            step_batches: list[tuple[torch.Tensor, torch.Tensor]] = []
-            local_active_tokens = 0
+            ce_tensors: list[torch.Tensor] = []
+            objective_tensors: list[torch.Tensor] = []
+            z_loss_tensors: list[torch.Tensor] = []
+            active_token_tensors: list[torch.Tensor] = []
+            nonfinite_tensors: list[torch.Tensor] = []
             local_examples = 0
-            for _ in range(training.grad_accum_steps):
+            for microbatch in range(training.grad_accum_steps):
                 with nvtx_range("data_h2d", enabled=self._nvtx):
                     inputs, labels = next(iterator)
                     inputs = inputs.to(self.device, non_blocking=True)
                     labels = labels.to(self.device, non_blocking=True)
-                local_active_tokens += int((labels != -100).sum().item())
                 local_examples += int(labels.size(0))
-                step_batches.append((inputs, labels))
-
-            active_t = torch.tensor(
-                [float(local_active_tokens), float(local_examples)],
-                dtype=torch.float64,
-                device=self.device,
-            )
-            if self.distributed.enabled:
-                active_t = self.distributed.all_reduce_sum(active_t)
-            global_active_tokens = float(active_t[0].item())
-            global_examples = int(round(active_t[1].item()))
-            if global_active_tokens <= 0.0:
-                raise RuntimeError(f"SFT training step {next_step} produced zero supervised tokens")
-
-            # DDP averages gradients by 1 / world_size, so scaling each local sum by
-            # world_size / global_active_tokens yields the exact global token-mean gradient.
-            loss_scale = float(self.distributed.world_size) / global_active_tokens
-
-            ce_tensors: list[torch.Tensor] = []
-            objective_tensors: list[torch.Tensor] = []
-            z_loss_tensors: list[torch.Tensor] = []
-            nonfinite_tensors: list[torch.Tensor] = []
-            for microbatch, (inputs, labels) in enumerate(step_batches):
                 loss_metrics: dict[str, torch.Tensor] = {}
                 with nvtx_range("forward_backward", enabled=self._nvtx):
                     self.forward_backward(
@@ -378,7 +358,6 @@ class SFTTrainer(GenericTrainer[ConfigSFT]):
                         self.compute_loss,
                         loss_kwargs={
                             "labels": labels,
-                            "loss_scale": loss_scale,
                             "metrics": loss_metrics,
                         },
                         sync_gradients=microbatch == training.grad_accum_steps - 1,
@@ -386,6 +365,7 @@ class SFTTrainer(GenericTrainer[ConfigSFT]):
                 ce_tensors.append(loss_metrics["ce_sum"])
                 objective_tensors.append(loss_metrics["objective_sum"])
                 z_loss_tensors.append(loss_metrics["z_loss_sum"])
+                active_token_tensors.append(loss_metrics["active_tokens"])
                 nonfinite_tensors.append(loss_metrics["nonfinite"])
                 if (
                     self.config.runtime.compile_model
@@ -402,10 +382,30 @@ class SFTTrainer(GenericTrainer[ConfigSFT]):
                 torch.stack(objective_tensors).to(dtype=torch.float64).sum(),
                 torch.stack(z_loss_tensors).to(dtype=torch.float64).sum(),
                 torch.stack(nonfinite_tensors).to(dtype=torch.float64).sum(),
+                torch.stack(active_token_tensors).to(dtype=torch.float64).sum(),
+                torch.tensor(float(local_examples), dtype=torch.float64, device=self.device),
             ])
             if self.distributed.enabled:
                 with nvtx_range("ddp_metrics_allreduce", enabled=self._nvtx):
                     step_stats = self.distributed.all_reduce_sum(step_stats)
+
+            # DDP averages gradients by 1 / world_size, so scaling the accumulated
+            # sum-loss gradients by world_size / global_active_tokens yields the
+            # exact global token-mean gradient without a pre-forward host sync.
+            grads_by_key: dict[tuple[torch.device, torch.dtype], list[torch.Tensor]] = {}
+            for parameter in self.model.parameters():
+                if parameter.grad is not None:
+                    grads_by_key.setdefault(
+                        (parameter.grad.device, parameter.grad.dtype), []
+                    ).append(parameter.grad)
+            if grads_by_key:
+                raw_grad_scale = float(self.distributed.world_size) / step_stats[4].clamp_min(1.0)
+                with nvtx_range("grad_scale", enabled=self._nvtx):
+                    for (grad_device, grad_dtype), group_grads in grads_by_key.items():
+                        torch._foreach_mul_(
+                            group_grads,
+                            raw_grad_scale.to(device=grad_device, dtype=grad_dtype),
+                        )
 
             metrics = self._diagnostics() if (self.distributed.is_main and run_diag) else {}
             with nvtx_range("grad_clip", enabled=self._nvtx):
@@ -418,7 +418,18 @@ class SFTTrainer(GenericTrainer[ConfigSFT]):
                     gradient_norm_t.detach().to(device=self.device, dtype=torch.float64).reshape(1),
                 ]).tolist()
 
-            ce_sum, objective_sum, z_loss_sum, nonfinite, gradient_norm = host_stats
+            (
+                ce_sum,
+                objective_sum,
+                z_loss_sum,
+                nonfinite,
+                global_active_tokens,
+                global_examples_f,
+                gradient_norm,
+            ) = host_stats
+            global_examples = int(round(global_examples_f))
+            if global_active_tokens <= 0.0:
+                raise RuntimeError(f"SFT training step {next_step} produced zero supervised tokens")
             if nonfinite > 0.0:
                 raise FloatingPointError(f"non-finite SFT objective at step {next_step}")
             if not math.isfinite(gradient_norm):
