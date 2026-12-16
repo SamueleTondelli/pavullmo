@@ -98,6 +98,11 @@ def encode_pair(
     """
     if _CHAT_ROLE_RE.search(context):
         ctx_ids = encode_with_chat_roles(tokenizer, context, add_bos=add_bos)
+        whole_ids = encode_with_chat_roles(
+            tokenizer, context + continuation, add_bos=add_bos
+        )
+        if len(whole_ids) > len(ctx_ids) and whole_ids[: len(ctx_ids)] == ctx_ids:
+            return ctx_ids, whole_ids[len(ctx_ids) :]
         cont_ids = tokenizer.encode(continuation, out_type=int)
         if not cont_ids:
             cont_ids = [tokenizer.eos_id()]
@@ -150,7 +155,7 @@ def format_chat_prompt(
             continue
         parts.append(f"<{role}>\n{content}\n")
     if add_generation_prompt:
-        parts.append("<assistant>")
+        parts.append("<assistant>\n")
     return "".join(parts)
 
 
@@ -327,7 +332,7 @@ class PavullmoLM(_TemplateLM):
         re_ord: Any = None,
     ) -> list[tuple[float, bool]]:
         inputs: list[torch.Tensor] = []
-        cont_toks_list: list[list[int]] = []
+        scored_cont_lens: list[int] = []
         input_lengths: list[int] = []
 
         for _, context_enc, continuation_enc in chunk:
@@ -335,13 +340,11 @@ class PavullmoLM(_TemplateLM):
                 context_enc = [self.prefix_token_id]
             if not continuation_enc:
                 raise ValueError("continuation_enc must be non-empty")
-            if len(continuation_enc) > self.max_length:
-                continuation_enc = continuation_enc[-self.max_length :]
 
             combined = (context_enc + continuation_enc)[-(self.max_length + 1) :]
             inp = torch.tensor(combined[:-1], dtype=torch.long)
             inputs.append(inp)
-            cont_toks_list.append(continuation_enc)
+            scored_cont_lens.append(min(len(continuation_enc), int(inp.numel())))
             input_lengths.append(int(inp.numel()))
 
         max_inp_len = max(input_lengths)
@@ -359,10 +362,9 @@ class PavullmoLM(_TemplateLM):
             log_probs = F.log_softmax(logits.float(), dim=-1)
 
         results: list[tuple[float, bool]] = []
-        for row_idx, (cache_key, ctx_toks, _) in enumerate(chunk):
-            cont_toks = cont_toks_list[row_idx]
+        for row_idx, (cache_key, ctx_toks, orig_cont_toks) in enumerate(chunk):
+            cont_len = scored_cont_lens[row_idx]
             inplen = input_lengths[row_idx]
-            cont_len = len(cont_toks)
             slice_lp = log_probs[row_idx, inplen - cont_len : inplen, :].unsqueeze(0)
             greedy_tokens = slice_lp.argmax(dim=-1)
 
@@ -370,15 +372,16 @@ class PavullmoLM(_TemplateLM):
                 expanded = re_ord.get_cache(
                     req_str=cache_key,
                     cxt_toks=ctx_toks,
-                    cont_toks=cont_toks,
+                    cont_toks=orig_cont_toks,
                     logits=slice_lp,
                 )
             else:
-                expanded = [(cache_key, cont_toks, slice_lp)]
+                expanded = [(cache_key, orig_cont_toks, slice_lp)]
 
             for req_str, cached_cont, cached_lp in expanded:
+                scored_cont = cached_cont[-cached_lp.size(1) :]
                 target = torch.tensor(
-                    cached_cont, dtype=torch.long, device=self._device
+                    scored_cont, dtype=torch.long, device=self._device
                 ).unsqueeze(0)
                 c_len = target.size(1)
                 lp_tail = cached_lp[:, -c_len:, :]

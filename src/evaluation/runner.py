@@ -73,6 +73,7 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
+        os.chmod(tmp_path, 0o664)
         tmp_path.replace(path)
     finally:
         if tmp_path is not None:
@@ -134,6 +135,7 @@ def _sync_results_csv(csv_path: Path, rows: list[dict[str, Any]]) -> None:
                 writer.writerow({k: new_row.get(k, "") for k in _RESULTS_CSV_COLUMNS})
             handle.flush()
             os.fsync(handle.fileno())
+        os.chmod(tmp_path, 0o664)
         tmp_path.replace(csv_path)
     finally:
         if tmp_path is not None:

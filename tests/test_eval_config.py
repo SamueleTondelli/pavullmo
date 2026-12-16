@@ -210,7 +210,7 @@ class EvalConfigTests(unittest.TestCase):
         self.assertEqual(cfg.name, "chat_trial")
         self.assertEqual([m.id for m in cfg.models], ["qwen2.5-0.5b-instruct", "smollm2-360m-instruct"])
         self.assertTrue(all(m.apply_chat_template for m in cfg.models))
-        self.assertEqual([s.name for s in cfg.suites], ["itabench_chat_ifeval", "itabench_chat_gsm8k"])
+        self.assertEqual([s.name for s in cfg.suites], ["itabench_chat_mc", "itabench_chat_ifeval"])
 
         styled = EvalModelConfig(
             id="chat_m",

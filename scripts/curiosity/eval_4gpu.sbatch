@@ -78,16 +78,21 @@ if [[ ! -d "$BENCHMARKS_DIR/ita-bench/tasks" ]]; then
         --benchmarks-dir "$BENCHMARKS_DIR"
 fi
 
-export NLTK_DATA="${NLTK_DATA:-$JOB_SCRATCH/nltk_data}"
-if [[ ! -d "$NLTK_DATA/tokenizers/punkt" || ! -d "$NLTK_DATA/tokenizers/punkt_tab" ]]; then
-    mkdir -p "$NLTK_DATA"
-    "$PYTHON_BIN" -c '
+export NLTK_DATA="${NLTK_DATA:-$HOME/nltk_data}"
+mkdir -p "$NLTK_DATA"
+chmod 700 "$NLTK_DATA"
+"$PYTHON_BIN" - <<'PY'
 import os, nltk
 dest = os.environ["NLTK_DATA"]
-nltk.download("punkt", download_dir=dest, quiet=True)
-nltk.download("punkt_tab", download_dir=dest, quiet=True)
-'
-fi
+for resource, pkg in (("tokenizers/punkt", "punkt"), ("tokenizers/punkt_tab", "punkt_tab")):
+    try:
+        nltk.data.find(resource)
+    except LookupError:
+        ok = nltk.download(pkg, download_dir=dest, quiet=True)
+        if not ok:
+            raise RuntimeError(f"nltk.download({pkg!r}) into {dest!r} failed")
+        nltk.data.find(resource)
+PY
 
 export MPLCONFIGDIR="${MPLCONFIGDIR:-$JOB_SCRATCH/matplotlib}"
 mkdir -p "$MPLCONFIGDIR"
@@ -117,6 +122,14 @@ if [[ "$EVAL_MODE" == "chat" ]]; then
         exit 1
     fi
 
+    SFT_FW2RAW_RUN_DIR="${SFT_FW2RAW_RUN_DIR:-}"
+    if [[ -z "$SFT_FW2RAW_RUN_DIR" && "${INCLUDE_FW2RAW:-1}" == "1" ]]; then
+        candidate="$CURIOSITY_TEAM_DIR/runs/sft/sft_300m_4k_fw2raw_6_muon_lr6e3_mlr1"
+        if [[ -d "$candidate" ]]; then
+            SFT_FW2RAW_RUN_DIR="$candidate"
+        fi
+    fi
+
     TOKENIZER_PATH="${TOKENIZER_PATH:-$CURIOSITY_TEAM_DIR/tokenizers/fw2hq_16k_v2/tokenizer.model}"
     if [[ ! -f "$TOKENIZER_PATH" ]]; then
         echo "ERROR: Tokenizer not found: $TOKENIZER_PATH" >&2
@@ -124,11 +137,11 @@ if [[ "$EVAL_MODE" == "chat" ]]; then
     fi
 
     CHAT_CFG="$JOB_SCRATCH/chat_eval_config.toml"
-    export SFT_RUN_DIR TOKENIZER_PATH CHAT_CFG BENCHMARKS_DIR CURIOSITY_TEAM_DIR
-    export EVAL_NAME="${EVAL_NAME:-sft_final_chat_eval}"
+    export SFT_RUN_DIR SFT_FW2RAW_RUN_DIR TOKENIZER_PATH CHAT_CFG BENCHMARKS_DIR CURIOSITY_TEAM_DIR
+    export EVAL_NAME="${EVAL_NAME:-sft_chat_itabench}"
     export INCLUDE_1B="${INCLUDE_1B:-0}"
+    export MC_LIMIT="${MC_LIMIT:-0}"
     export IFEVAL_LIMIT="${IFEVAL_LIMIT:-0}"
-    export GSM8K_LIMIT="${GSM8K_LIMIT:-0}"
     export PAVULLMO_BS="${PAVULLMO_BS:-64}"
     export HF_SMALL_BS="${HF_SMALL_BS:-64}"
     export HF_1B_BS="${HF_1B_BS:-32}"
@@ -137,7 +150,11 @@ if [[ "$EVAL_MODE" == "chat" ]]; then
 import os
 from pathlib import Path
 from config import EvalConfig, EvalModelConfig, EvalRuntimeConfig, EvalSuiteConfig, ModelMetadataOverride
-from evaluation.models.pavullmo_lm import DEFAULT_CHAT_SYSTEM_PROMPT
+
+CHAT_SYSTEM_PROMPT = (
+    "Sei un assistente AI competente in italiano. "
+    "Rispondi in modo accurato e segui esattamente le istruzioni dell'utente."
+)
 
 team_dir = os.environ["CURIOSITY_TEAM_DIR"]
 models = [
@@ -150,13 +167,35 @@ models = [
         dtype="bfloat16",
         batch_size=os.environ["PAVULLMO_BS"],
         apply_chat_template=True,
-        system_instruction=DEFAULT_CHAT_SYSTEM_PROMPT,
+        system_instruction=CHAT_SYSTEM_PROMPT,
         metadata=ModelMetadataOverride(
             training_tokens=12_872_000_744,
             italian_tokens=12_872_000_744,
-            compute_budget_note="10.21B pretrain + ~2.02B 4K YaRN midtrain (step 1922) + 0.65B SFT (step 2024)",
+            compute_budget_note="10.21B FW2-HQ pretrain + ~2.02B 4K YaRN midtrain (step 1922) + 0.65B SFT (step 2024)",
         ),
     ),
+]
+fw2raw_dir = os.environ.get("SFT_FW2RAW_RUN_DIR", "")
+if fw2raw_dir:
+    models.append(
+        EvalModelConfig(
+            id="pavullmo-sft-fw2raw",
+            backend="pavullmo",
+            role="sft",
+            path=fw2raw_dir,
+            tokenizer=os.environ["TOKENIZER_PATH"],
+            dtype="bfloat16",
+            batch_size=os.environ["PAVULLMO_BS"],
+            apply_chat_template=True,
+            system_instruction=CHAT_SYSTEM_PROMPT,
+            metadata=ModelMetadataOverride(
+                training_tokens=12_872_000_744,
+                italian_tokens=12_872_000_744,
+                compute_budget_note="10.21B FW2-raw pretrain + ~2.02B 4K YaRN midtrain (step 1922) + 0.65B SFT (step 2024)",
+            ),
+        )
+    )
+models.extend([
     EvalModelConfig(
         id="qwen2.5-0.5b-instruct",
         backend="hf",
@@ -166,6 +205,7 @@ models = [
         batch_size=os.environ["HF_SMALL_BS"],
         max_length=4096,
         apply_chat_template=True,
+        system_instruction=CHAT_SYSTEM_PROMPT,
     ),
     EvalModelConfig(
         id="smollm2-360m-instruct",
@@ -176,8 +216,9 @@ models = [
         batch_size=os.environ["HF_SMALL_BS"],
         max_length=4096,
         apply_chat_template=True,
+        system_instruction=CHAT_SYSTEM_PROMPT,
     ),
-]
+])
 if os.environ.get("INCLUDE_1B", "0") == "1":
     models.extend([
         EvalModelConfig(
@@ -189,6 +230,7 @@ if os.environ.get("INCLUDE_1B", "0") == "1":
             batch_size=os.environ["HF_1B_BS"],
             max_length=4096,
             apply_chat_template=True,
+            system_instruction=CHAT_SYSTEM_PROMPT,
         ),
         EvalModelConfig(
             id="smollm2-1.7b-instruct",
@@ -199,6 +241,7 @@ if os.environ.get("INCLUDE_1B", "0") == "1":
             batch_size=os.environ["HF_1B_BS"],
             max_length=4096,
             apply_chat_template=True,
+            system_instruction=CHAT_SYSTEM_PROMPT,
         ),
     ])
 
@@ -207,19 +250,19 @@ cfg = EvalConfig(
     models=models,
     suites=[
         EvalSuiteConfig(
+            name="itabench_chat_mc",
+            kind="itabench",
+            tasks=["itabench_adapt_cloze", "itabench_adapt_mc", "itabench_trans_it-it"],
+            num_fewshot=0,
+            limit=int(os.environ["MC_LIMIT"]),
+            log_samples=False,
+        ),
+        EvalSuiteConfig(
             name="itabench_chat_ifeval",
             kind="itabench",
             tasks=["itabench_leaderboard_ifeval_it"],
             num_fewshot=0,
             limit=int(os.environ["IFEVAL_LIMIT"]),
-            log_samples=True,
-        ),
-        EvalSuiteConfig(
-            name="itabench_chat_gsm8k",
-            kind="itabench",
-            tasks=["itabench_gsm8k_generation_it-it"],
-            num_fewshot=0,
-            limit=int(os.environ["GSM8K_LIMIT"]),
             log_samples=True,
         ),
     ],

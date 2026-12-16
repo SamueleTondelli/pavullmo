@@ -4,11 +4,12 @@
 # eval_4gpu.sbatch.
 #
 # Suites:
+#   - itabench_chat_mc:     itabench_adapt_cloze, itabench_adapt_mc, itabench_trans_it-it (0-shot loglikelihood w/ chat template)
 #   - itabench_chat_ifeval: itabench_leaderboard_ifeval_it (full 542 prompts by default)
-#   - itabench_chat_gsm8k:  itabench_gsm8k_generation_it-it (full 1,319 test prompts by default)
 #
 # Models (default):
-#   - pavullmo-sft-final (sft_300m_4k_mtfinal_bs256_6_muon_lr6e3_mlr1, chat.py template)
+#   - pavullmo-sft-final  (sft_300m_4k_mtfinal_bs256_6_muon_lr6e3_mlr1)
+#   - pavullmo-sft-fw2raw (sft_300m_4k_fw2raw_6_muon_lr6e3_mlr1, when present)
 #   - Qwen/Qwen2.5-0.5B-Instruct
 #   - HuggingFaceTB/SmolLM2-360M-Instruct
 #   With --include-1b: also Qwen/Qwen2.5-1.5B-Instruct and SmolLM2-1.7B-Instruct
@@ -30,8 +31,9 @@ set -euo pipefail
 
 DRY_RUN=0
 INCLUDE_1B="${INCLUDE_1B:-0}"
+INCLUDE_FW2RAW="${INCLUDE_FW2RAW:-1}"
+MC_LIMIT="${MC_LIMIT:-0}"
 IFEVAL_LIMIT="${IFEVAL_LIMIT:-0}"
-GSM8K_LIMIT="${GSM8K_LIMIT:-0}"
 EVAL_NAME="${EVAL_NAME:-}"
 SMOKE=0
 
@@ -47,8 +49,8 @@ while [[ $# -gt 0 ]]; do
             ;;
         --smoke)
             SMOKE=1
+            MC_LIMIT=50
             IFEVAL_LIMIT=50
-            GSM8K_LIMIT=50
             shift
             ;;
         --name)
@@ -72,11 +74,11 @@ done
 
 if [[ -z "$EVAL_NAME" ]]; then
     if [[ "$SMOKE" -eq 1 ]]; then
-        EVAL_NAME="sft_final_chat_smoke"
+        EVAL_NAME="sft_chat_itabench_smoke"
     elif [[ "$INCLUDE_1B" == "1" ]]; then
-        EVAL_NAME="sft_final_chat_all"
+        EVAL_NAME="sft_chat_itabench_all"
     else
-        EVAL_NAME="sft_final_chat_eval"
+        EVAL_NAME="sft_chat_itabench"
     fi
 fi
 
@@ -101,9 +103,12 @@ if [[ "$DRY_RUN" -eq 0 ]]; then
     mkdir -p "$LOG_DIR"
 fi
 
-EXPORT_VARS="ALL,EVAL_MODE=chat,EVAL_NAME=${EVAL_NAME},INCLUDE_1B=${INCLUDE_1B},IFEVAL_LIMIT=${IFEVAL_LIMIT},GSM8K_LIMIT=${GSM8K_LIMIT}"
+EXPORT_VARS="ALL,EVAL_MODE=chat,EVAL_NAME=${EVAL_NAME},INCLUDE_1B=${INCLUDE_1B},INCLUDE_FW2RAW=${INCLUDE_FW2RAW},MC_LIMIT=${MC_LIMIT},IFEVAL_LIMIT=${IFEVAL_LIMIT}"
 if [[ -n "${SFT_RUN_DIR:-}" ]]; then
     EXPORT_VARS+=",SFT_RUN_DIR=${SFT_RUN_DIR}"
+fi
+if [[ -n "${SFT_FW2RAW_RUN_DIR:-}" ]]; then
+    EXPORT_VARS+=",SFT_FW2RAW_RUN_DIR=${SFT_FW2RAW_RUN_DIR}"
 fi
 if [[ -n "${TOKENIZER_PATH:-}" ]]; then
     EXPORT_VARS+=",TOKENIZER_PATH=${TOKENIZER_PATH}"
@@ -127,7 +132,8 @@ echo "SLURM logs:   $LOG_DIR"
 echo "Eval name:    $EVAL_NAME"
 echo "GPUs / time:  ${SLURM_GPUS}x B300 / $WALLTIME"
 echo "Include 1.5B: $INCLUDE_1B"
-echo "Limits:       ifeval=$IFEVAL_LIMIT, gsm8k=$GSM8K_LIMIT (0=full split)"
+echo "Include fw2raw: $INCLUDE_FW2RAW"
+echo "Limits:       mc=$MC_LIMIT, ifeval=$IFEVAL_LIMIT (0=full split)"
 echo
 
 if [[ "$DRY_RUN" -eq 1 ]]; then

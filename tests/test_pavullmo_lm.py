@@ -96,7 +96,7 @@ class PavullmoLMTests(unittest.TestCase):
                     {"role": "user", "content": "Ciao"},
                 ]
             )
-            self.assertEqual(formatted, "<system>\nSei utile.\n<user>\nCiao\n<assistant>")
+            self.assertEqual(formatted, "<system>\nSei utile.\n<user>\nCiao\n<assistant>\n")
             self.assertEqual(
                 format_chat_prompt(
                     [
@@ -104,7 +104,7 @@ class PavullmoLMTests(unittest.TestCase):
                         {"role": "user", "content": "  Ciao  "},
                     ]
                 ),
-                "<user>\nCiao\n<assistant>",
+                "<user>\nCiao\n<assistant>\n",
             )
 
             expected_chatpy_ids = [
@@ -114,8 +114,16 @@ class PavullmoLMTests(unittest.TestCase):
                 tok.piece_to_id("<user>"),
                 *tok.encode("\nCiao\n", out_type=int),
                 tok.piece_to_id("<assistant>"),
+                *tok.encode("\n", out_type=int),
             ]
             self.assertEqual(encode_with_chat_roles(tok, formatted), expected_chatpy_ids)
+
+            chat_ctx, chat_cont = encode_pair(tok, formatted, "Roma")
+            self.assertEqual(chat_ctx, expected_chatpy_ids)
+            self.assertEqual(
+                chat_ctx + chat_cont,
+                encode_with_chat_roles(tok, formatted + "Roma"),
+            )
 
     def test_loglikelihood_and_rolling_match_reference_forward_pass(self):
         with tempfile.TemporaryDirectory() as folder:
