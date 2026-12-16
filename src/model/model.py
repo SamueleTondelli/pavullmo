@@ -217,6 +217,95 @@ class RoPE(nn.Module):
         return x * cos + self._rotate_half(x) * sin
 
 
+class StaticKVCache:
+    """Pre-allocated static key/value cache for CUDA-graph-friendly autoregressive decoding."""
+
+    def __init__(
+        self,
+        *,
+        n_blocks: int,
+        batch_size: int,
+        num_kv_heads: int,
+        max_seq_len: int,
+        head_dim: int,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> None:
+        if batch_size <= 0:
+            raise ValueError("batch_size must be positive")
+        self.n_blocks = n_blocks
+        self.batch_size = batch_size
+        self.num_kv_heads = num_kv_heads
+        self.max_seq_len = max_seq_len
+        self.head_dim = head_dim
+        self.device = device
+        self.dtype = dtype
+        shape = (batch_size, num_kv_heads, max_seq_len, head_dim)
+        self.k: list[torch.Tensor] = [
+            torch.zeros(shape, device=device, dtype=dtype) for _ in range(n_blocks)
+        ]
+        self.v: list[torch.Tensor] = [
+            torch.zeros(shape, device=device, dtype=dtype) for _ in range(n_blocks)
+        ]
+        self.pos_range: torch.Tensor = torch.arange(
+            max_seq_len, device=device, dtype=torch.int64
+        ).view(1, 1, 1, max_seq_len)
+
+    @classmethod
+    def for_model(
+        cls,
+        model: "DecoderTransformer",
+        *,
+        batch_size: int = 1,
+        device: torch.device | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> "StaticKVCache":
+        """Allocate a static KV cache sized to the given DecoderTransformer."""
+        cfg = model.config
+        if device is None:
+            device = model.embeddings.weight.device
+        if dtype is None:
+            if device.type == "cuda" and torch.cuda.is_bf16_supported():
+                dtype = torch.bfloat16
+            else:
+                dtype = model.embeddings.weight.dtype
+        num_kv_heads = cfg.num_kv_heads or cfg.attn_heads
+        head_dim = cfg.embed_dim // cfg.attn_heads
+        return cls(
+            n_blocks=cfg.n_blocks,
+            batch_size=batch_size,
+            num_kv_heads=num_kv_heads,
+            max_seq_len=cfg.seq_len,
+            head_dim=head_dim,
+            device=device,
+            dtype=dtype,
+        )
+
+    def update(
+        self,
+        layer_idx: int,
+        k_new: torch.Tensor,
+        v_new: torch.Tensor,
+        cache_pos: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Write key/value slices at `cache_pos` and return the full layer buffers."""
+        k_buf = self.k[layer_idx]
+        v_buf = self.v[layer_idx]
+        if k_new.dtype != k_buf.dtype:
+            k_new = k_new.to(dtype=k_buf.dtype)
+        if v_new.dtype != v_buf.dtype:
+            v_new = v_new.to(dtype=v_buf.dtype)
+        k_buf.index_copy_(2, cache_pos, k_new)
+        v_buf.index_copy_(2, cache_pos, v_new)
+        return k_buf, v_buf
+
+    def reset(self) -> None:
+        """Zero all cached key and value buffers in-place."""
+        for k_buf, v_buf in zip(self.k, self.v):
+            k_buf.zero_()
+            v_buf.zero_()
+
+
 class CausalSelfAttention(nn.Module):
     def __init__(self, config: ModelConfig, *, rope: RoPE | None = None):
         super().__init__()
@@ -305,6 +394,9 @@ class CausalSelfAttention(nn.Module):
         position_ids: torch.Tensor | None = None,
         block_mask: BlockMask | None = None,
         attn_mask: torch.Tensor | None = None,
+        kv_cache: StaticKVCache | None = None,
+        cache_pos: torch.Tensor | None = None,
+        layer_idx: int = 0,
     ) -> torch.Tensor:
         batch_size = x.size(0)
         query, key, value = self.project_qkv(x, position_ids=position_ids)
@@ -315,7 +407,33 @@ class CausalSelfAttention(nn.Module):
             dropout = 0.0
 
         enable_gqa = self.num_kv_heads != self.num_heads
-        if block_mask is not None:
+        if kv_cache is not None:
+            if cache_pos is None:
+                raise ValueError("cache_pos is required when kv_cache is provided")
+            k_full, v_full = kv_cache.update(layer_idx, key, value, cache_pos)
+            if attn_mask is not None:
+                if query.dtype != k_full.dtype:
+                    query = query.to(dtype=k_full.dtype)
+                y = F.scaled_dot_product_attention(
+                    query,
+                    k_full,
+                    v_full,
+                    attn_mask=attn_mask,
+                    dropout_p=dropout,
+                    is_causal=False,
+                    enable_gqa=enable_gqa,
+                )
+            else:
+                y = F.scaled_dot_product_attention(
+                    query,
+                    key,
+                    value,
+                    attn_mask=None,
+                    dropout_p=dropout,
+                    is_causal=True,
+                    enable_gqa=enable_gqa,
+                )
+        elif block_mask is not None:
             y = _run_flex_attention(
                 query, key, value, block_mask=block_mask, enable_gqa=enable_gqa,
             )
@@ -391,10 +509,19 @@ class TransformerBlock(nn.Module):
         position_ids: torch.Tensor | None = None,
         block_mask: BlockMask | None = None,
         attn_mask: torch.Tensor | None = None,
+        kv_cache: StaticKVCache | None = None,
+        cache_pos: torch.Tensor | None = None,
+        layer_idx: int = 0,
     ) -> torch.Tensor:
         x = self.attn_norm(x)
         x = self.attn(
-            x, position_ids=position_ids, block_mask=block_mask, attn_mask=attn_mask,
+            x,
+            position_ids=position_ids,
+            block_mask=block_mask,
+            attn_mask=attn_mask,
+            kv_cache=kv_cache,
+            cache_pos=cache_pos,
+            layer_idx=layer_idx,
         )
         x = self.post_attn_norm(x)
         return self.attn_dropout(x)
@@ -412,9 +539,18 @@ class TransformerBlock(nn.Module):
         position_ids: torch.Tensor | None = None,
         block_mask: BlockMask | None = None,
         attn_mask: torch.Tensor | None = None,
+        kv_cache: StaticKVCache | None = None,
+        cache_pos: torch.Tensor | None = None,
+        layer_idx: int = 0,
     ) -> torch.Tensor:
         x = x + self.attn_residual(
-            x, position_ids=position_ids, block_mask=block_mask, attn_mask=attn_mask,
+            x,
+            position_ids=position_ids,
+            block_mask=block_mask,
+            attn_mask=attn_mask,
+            kv_cache=kv_cache,
+            cache_pos=cache_pos,
+            layer_idx=layer_idx,
         )
         return x + self.ffn_residual(x)
 
@@ -483,11 +619,43 @@ class DecoderTransformer(nn.Module):
         position_ids: torch.Tensor | None = None,
         block_mask: BlockMask | None = None,
         attn_mask: torch.Tensor | None = None,
+        kv_cache: StaticKVCache | None = None,
+        cache_pos: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if kv_cache is not None:
+            if block_mask is not None:
+                raise ValueError("block_mask cannot be combined with kv_cache")
+            if cache_pos is None or cache_pos.ndim != 1 or cache_pos.numel() != x.size(1):
+                raise ValueError(
+                    "cache_pos must be a 1-D tensor matching the input sequence length"
+                )
+            if position_ids is None:
+                position_ids = cache_pos.unsqueeze(0)
+            if attn_mask is None:
+                seq_len = x.size(1)
+                if seq_len == 1:
+                    # Keep 1-token decode free of .item() syncs for CUDA graph capture.
+                    attn_mask = kv_cache.pos_range <= cache_pos.view(1, 1, 1, 1)
+                else:
+                    start = int(cache_pos[0].item())
+                    end = int(cache_pos[-1].item())
+                    if start < 0 or end >= kv_cache.max_seq_len:
+                        raise ValueError(
+                            f"cache_pos [{start}, {end}] out of bounds for max_seq_len={kv_cache.max_seq_len}"
+                        )
+                    if start > 0:
+                        attn_mask = kv_cache.pos_range <= cache_pos.view(1, 1, seq_len, 1)
+
         x = self.embeddings(x)
-        for layer in self.layers:
+        for idx, layer in enumerate(self.layers):
             x = layer(
-                x, position_ids=position_ids, block_mask=block_mask, attn_mask=attn_mask,
+                x,
+                position_ids=position_ids,
+                block_mask=block_mask,
+                attn_mask=attn_mask,
+                kv_cache=kv_cache,
+                cache_pos=cache_pos,
+                layer_idx=idx,
             )
         return self.norm(x)
 
@@ -499,10 +667,20 @@ class DecoderTransformer(nn.Module):
         block_mask: BlockMask | None = None,
         attn_mask: torch.Tensor | None = None,
         return_hidden: bool = False,
+        kv_cache: StaticKVCache | None = None,
+        cache_pos: torch.Tensor | None = None,
+        last_token_only: bool = False,
     ) -> torch.Tensor:
         hidden = self.forward_hidden(
-            x, position_ids=position_ids, block_mask=block_mask, attn_mask=attn_mask,
+            x,
+            position_ids=position_ids,
+            block_mask=block_mask,
+            attn_mask=attn_mask,
+            kv_cache=kv_cache,
+            cache_pos=cache_pos,
         )
+        if last_token_only:
+            hidden = hidden[:, -1:, :]
         if return_hidden:
             return hidden
         return F.linear(hidden, self.embeddings.weight, bias=None)

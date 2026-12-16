@@ -12,7 +12,7 @@ from typing import Any
 import sentencepiece as spm
 import torch
 
-from model import DecoderTransformer
+from model import DecoderTransformer, StaticKVCache
 from pavullmo.generate import load_model
 
 
@@ -227,23 +227,57 @@ def generate_reply(
     )
 
     with autocast_context:
-        for _ in range(step_budget):
-            input_ids = torch.tensor(token_ids, dtype=torch.long, device=device).unsqueeze(0)
-            logits = model(input_ids)[0, -1]
-            next_token = sample_next_token(
-                logits,
-                blocked_ids=blocked_ids,
-                generated_ids=generated_ids,
-                temperature=temperature,
-                top_k=top_k,
-                top_p=top_p,
-                repetition_penalty=repetition_penalty,
-                generator=generator,
-            )
-            if next_token in stop_ids:
-                break
-            token_ids.append(next_token)
-            generated_ids.append(next_token)
+        if isinstance(model, DecoderTransformer):
+            kv_cache = StaticKVCache.for_model(model, batch_size=1, device=device)
+            prompt_tensor = torch.tensor(token_ids, dtype=torch.long, device=device).unsqueeze(0)
+            cache_pos = torch.arange(len(token_ids), dtype=torch.long, device=device)
+            logits = model(
+                prompt_tensor,
+                kv_cache=kv_cache,
+                cache_pos=cache_pos,
+                last_token_only=True,
+            )[0, -1]
+            token_buf = torch.empty((1, 1), dtype=torch.long, device=device)
+            pos_buf = torch.empty((1,), dtype=torch.long, device=device)
+            for step_idx in range(step_budget):
+                next_token = sample_next_token(
+                    logits,
+                    blocked_ids=blocked_ids,
+                    generated_ids=generated_ids,
+                    temperature=temperature,
+                    top_k=top_k,
+                    top_p=top_p,
+                    repetition_penalty=repetition_penalty,
+                    generator=generator,
+                )
+                if next_token in stop_ids:
+                    break
+                generated_ids.append(next_token)
+                if step_idx + 1 < step_budget:
+                    pos = len(token_ids) + len(generated_ids) - 1
+                    token_buf.fill_(next_token)
+                    pos_buf.fill_(pos)
+                    logits = model(
+                        token_buf, kv_cache=kv_cache, cache_pos=pos_buf
+                    )[0, -1]
+        else:
+            for _ in range(step_budget):
+                input_ids = torch.tensor(token_ids, dtype=torch.long, device=device).unsqueeze(0)
+                logits = model(input_ids)[0, -1]
+                next_token = sample_next_token(
+                    logits,
+                    blocked_ids=blocked_ids,
+                    generated_ids=generated_ids,
+                    temperature=temperature,
+                    top_k=top_k,
+                    top_p=top_p,
+                    repetition_penalty=repetition_penalty,
+                    generator=generator,
+                )
+                if next_token in stop_ids:
+                    break
+                token_ids.append(next_token)
+                generated_ids.append(next_token)
 
     reply = tokenizer.decode(generated_ids).strip()
     return reply, trimmed_history, dropped_turns
@@ -329,6 +363,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default="auto",
         help="Execution device (default: auto)",
     )
+    parser.add_argument(
+        "--no-compile",
+        action="store_true",
+        help="Disable torch.compile CUDA graph decode acceleration in interactive mode",
+    )
 
     args = parser.parse_args(argv)
     if args.max_new_tokens < 1:
@@ -398,8 +437,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(reply)
         return 0
 
+    from pavullmo.inference import ChatEngine
+
+    engine = ChatEngine(
+        model,
+        tokenizer,
+        device,
+        model_name=model_dir.name,
+        checkpoint_path=checkpoint_path or model_dir,
+        compile_decode=not args.no_compile,
+    )
     print(
-        f"SFT chat ready (seq_len={sequence_length}, device={device}). "
+        f"SFT chat ready (seq_len={sequence_length}, device={device}, compiled={engine.compiled}). "
         "Commands: /reset, /system [text], /history, /quit (or Ctrl-D)."
     )
     if system_prompt:
@@ -420,6 +469,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             break
         if user_text in {"/reset", "/clear"}:
             history.clear()
+            engine.reset_cache()
             print("[history cleared]")
             continue
         if user_text == "/history":
@@ -437,13 +487,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         candidate_history = [*history, {"role": "user", "content": user_text}]
         try:
-            reply, trimmed_history, dropped_turns = generate_reply(
-                model,
-                tokenizer,
-                special_ids,
+            parts: list[str] = []
+            last_chunk = None
+            printed_header = False
+            for chunk in engine.stream_reply(
                 candidate_history,
-                device,
-                sequence_length,
                 system_prompt=system_prompt,
                 max_new_tokens=args.max_new_tokens,
                 temperature=args.temperature,
@@ -451,15 +499,33 @@ def main(argv: Sequence[str] | None = None) -> int:
                 top_p=args.top_p,
                 repetition_penalty=args.repetition_penalty,
                 generator=generator,
-            )
+            ):
+                if not printed_header:
+                    if chunk.dropped_turns:
+                        print(
+                            f"[trimmed {chunk.dropped_turns} older turn(s) to fit context={sequence_length}]"
+                        )
+                    print("Assistant> ", end="", flush=True)
+                    printed_header = True
+                if chunk.delta:
+                    print(chunk.delta, end="", flush=True)
+                    parts.append(chunk.delta)
+                last_chunk = chunk
+            print()
         except ValueError as error:
             print(f"Error: {error}")
             continue
 
-        if dropped_turns:
-            print(f"[trimmed {dropped_turns} older turn(s) to fit context={sequence_length}]")
+        reply = "".join(parts).strip()
+        if last_chunk is not None:
+            print(
+                f"[{last_chunk.generated_tokens} tok | TTFT {last_chunk.ttft_s * 1000:.0f} ms | "
+                f"{last_chunk.tokens_per_sec:.1f} tok/s]"
+            )
+            trimmed_history = last_chunk.trimmed_history
+        else:
+            trimmed_history = candidate_history
         history = [*trimmed_history, {"role": "assistant", "content": reply}]
-        print(f"Assistant> {reply}")
 
     return 0
 
