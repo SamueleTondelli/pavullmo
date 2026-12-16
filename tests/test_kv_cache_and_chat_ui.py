@@ -278,6 +278,72 @@ class StaticKVCacheAndChatUITests(unittest.TestCase):
             self.assertEqual(last_chunk.finish_reason, "cancelled")
             self.assertLessEqual(last_chunk.generated_tokens, 3)
 
+    def test_stream_reply_preserves_autocast_across_yield(self) -> None:
+        torch.manual_seed(13)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tok_path = _train_italian_test_tokenizer(root)
+            sp = spm.SentencePieceProcessor(model_file=str(tok_path))
+            cfg = ModelConfig(
+                vocab_size=sp.vocab_size(),
+                n_blocks=2,
+                embed_dim=32,
+                attn_heads=4,
+                num_kv_heads=2,
+                ffn_dim=64,
+                seq_len=128,
+                qk_norm=True,
+                peri_ln=True,
+                peri_ln_init="gpt_scaled",
+                split_qkv_projections=True,
+                ffn_bias=False,
+            )
+            model = DecoderTransformer(cfg).eval()
+            engine = ChatEngine(model, sp, torch.device("cpu"), compile_decode=False)
+            engine.kv_cache = StaticKVCache.for_model(
+                model,
+                batch_size=1,
+                device=torch.device("cpu"),
+                dtype=torch.bfloat16,
+            )
+
+            autocast_states: list[bool] = []
+            hook = model.register_forward_pre_hook(
+                lambda _mod, _inputs: autocast_states.append(torch.is_autocast_enabled("cpu"))
+            )
+            try:
+                expected = "Ecco le principali attrazioni di Bologna!"
+                scripted_ids = [*sp.encode(expected, out_type=int), sp.eos_id()]
+                scripted_iter = iter(scripted_ids)
+                history = [{"role": "user", "content": "Quali sono le attrazioni di Bologna?"}]
+                with (
+                    patch.object(
+                        engine,
+                        "_autocast_context",
+                        side_effect=lambda: torch.autocast(device_type="cpu", dtype=torch.bfloat16),
+                    ),
+                    patch(
+                        "pavullmo.inference.sample_next_token",
+                        side_effect=lambda *args, **kwargs: next(scripted_iter),
+                    ),
+                ):
+                    chunks = list(
+                        engine.stream_reply(
+                            history,
+                            system_prompt="Sei un assistente utile.",
+                            max_new_tokens=len(scripted_ids) + 2,
+                            temperature=0.0,
+                        )
+                    )
+            finally:
+                hook.remove()
+
+            self.assertTrue(chunks[-1].done)
+            self.assertEqual(chunks[-1].finish_reason, "stop")
+            self.assertEqual("".join(c.delta for c in chunks).strip(), expected)
+            self.assertGreaterEqual(len(autocast_states), 4)
+            self.assertTrue(all(autocast_states), f"autocast dropped across yield: {autocast_states}")
+
     @unittest.skipUnless(
         torch.cuda.is_available() and torch.cuda.is_bf16_supported(),
         "CUDA with BF16 support required for compiled CUDA graph test",
@@ -339,6 +405,40 @@ class StaticKVCacheAndChatUITests(unittest.TestCase):
                 turn2, max_new_tokens=12, temperature=0.0
             )
             self.assertEqual(reply2_compiled, reply2_eager)
+
+            # Explicit multi-yield streaming check under BF16 autocast + StaticKVCache
+            streamed_text = "Ecco le principali attrazioni di Bologna!"
+            stream_ids = [*sp.encode(streamed_text, out_type=int), sp.eos_id()]
+            turn_stream = [{"role": "user", "content": "Consigliami Bologna."}]
+            compiled_engine.reset_cache()
+            eager_engine.reset_cache()
+            with patch(
+                "pavullmo.inference.sample_next_token",
+                side_effect=lambda *args, **kwargs: next(compiled_iter),
+            ):
+                compiled_iter = iter(stream_ids)
+                compiled_chunks = list(
+                    compiled_engine.stream_reply(
+                        turn_stream,
+                        max_new_tokens=len(stream_ids) + 2,
+                        temperature=0.0,
+                    )
+                )
+            with patch(
+                "pavullmo.inference.sample_next_token",
+                side_effect=lambda *args, **kwargs: next(eager_iter),
+            ):
+                eager_iter = iter(stream_ids)
+                eager_chunks = list(
+                    eager_engine.stream_reply(
+                        turn_stream,
+                        max_new_tokens=len(stream_ids) + 2,
+                        temperature=0.0,
+                    )
+                )
+            self.assertEqual("".join(c.delta for c in compiled_chunks).strip(), streamed_text)
+            self.assertEqual("".join(c.delta for c in eager_chunks).strip(), streamed_text)
+            self.assertGreaterEqual(len(eager_chunks), 4)
 
     def test_chat_ui_http_endpoints(self) -> None:
         torch.manual_seed(19)

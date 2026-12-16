@@ -138,7 +138,8 @@ class ChatEngine:
         self._pos_buf.fill_(pos)
         if self.compiled:
             torch.compiler.cudagraph_mark_step_begin()
-        logits = self._decode_fn(self._token_buf, self._pos_buf)
+        with self._autocast_context():
+            logits = self._decode_fn(self._token_buf, self._pos_buf)
         # Clone so the next CUDA graph replay does not overwrite the returned slice.
         return logits.clone() if self.compiled else logits
 
@@ -157,8 +158,8 @@ class ChatEngine:
                 cache_pos=prefill_pos,
                 last_token_only=True,
             )
-            self._run_decode_step(bos_id, 2)
-            self._run_decode_step(bos_id, 3)
+        self._run_decode_step(bos_id, 2)
+        self._run_decode_step(bos_id, 3)
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
         self.reset_cache()
@@ -262,83 +263,83 @@ class ChatEngine:
             ttft_s = 0.0
             t_start = time.perf_counter()
 
-            with self._autocast_context():
-                lcp = self._compute_prefix_overlap(prompt_ids)
-                new_tokens = prompt_ids[lcp:]
-                if len(new_tokens) == 1:
-                    logits = self._run_decode_step(new_tokens[0], lcp)
-                else:
-                    input_ids = torch.tensor(
-                        new_tokens, dtype=torch.long, device=self.device
-                    ).unsqueeze(0)
-                    cache_pos = torch.arange(
-                        lcp, len(prompt_ids), dtype=torch.long, device=self.device
-                    )
+            lcp = self._compute_prefix_overlap(prompt_ids)
+            new_tokens = prompt_ids[lcp:]
+            if len(new_tokens) == 1:
+                logits = self._run_decode_step(new_tokens[0], lcp)
+            else:
+                input_ids = torch.tensor(
+                    new_tokens, dtype=torch.long, device=self.device
+                ).unsqueeze(0)
+                cache_pos = torch.arange(
+                    lcp, len(prompt_ids), dtype=torch.long, device=self.device
+                )
+                with self._autocast_context():
                     logits = self.model(
                         input_ids,
                         kv_cache=self.kv_cache,
                         cache_pos=cache_pos,
                         last_token_only=True,
                     )[0, -1]
-                self._cached_token_ids = list(prompt_ids)
+            self._cached_token_ids = list(prompt_ids)
 
-                for step_idx in range(step_budget):
-                    if cancel_event is not None and cancel_event.is_set():
-                        finish_reason = "cancelled"
-                        break
+            for step_idx in range(step_budget):
+                if cancel_event is not None and cancel_event.is_set():
+                    finish_reason = "cancelled"
+                    break
 
-                    next_token = sample_next_token(
-                        logits,
-                        blocked_ids=blocked_ids,
-                        generated_ids=generated_ids,
-                        temperature=temperature,
-                        top_k=top_k,
-                        top_p=top_p,
-                        repetition_penalty=repetition_penalty,
-                        generator=generator,
+                next_token = sample_next_token(
+                    logits,
+                    blocked_ids=blocked_ids,
+                    generated_ids=generated_ids,
+                    temperature=temperature,
+                    top_k=top_k,
+                    top_p=top_p,
+                    repetition_penalty=repetition_penalty,
+                    generator=generator,
+                )
+                if next_token in stop_ids:
+                    finish_reason = "stop"
+                    break
+
+                generated_ids.append(next_token)
+                now = time.perf_counter()
+                if len(generated_ids) == 1:
+                    ttft_s = now - t_start
+
+                decoded = self.tokenizer.decode(generated_ids)
+                if not emitted_text:
+                    decoded = decoded.lstrip()
+
+                is_last_step = step_idx + 1 >= step_budget
+                # Wait for complete UTF-8 byte-fallback sequences before emitting.
+                if (
+                    not decoded.endswith("\ufffd") or is_last_step
+                ) and len(decoded) > len(emitted_text):
+                    delta = decoded[len(emitted_text) :]
+                    emitted_text = decoded
+                    elapsed_s = max(now - t_start, 1e-6)
+                    yield StreamChunk(
+                        delta=delta,
+                        done=False,
+                        finish_reason=None,
+                        prompt_tokens=len(prompt_ids),
+                        generated_tokens=len(generated_ids),
+                        ttft_s=ttft_s,
+                        elapsed_s=elapsed_s,
+                        tokens_per_sec=len(generated_ids) / elapsed_s,
+                        trimmed_history=trimmed_history,
+                        dropped_turns=dropped_turns,
                     )
-                    if next_token in stop_ids:
-                        finish_reason = "stop"
-                        break
 
-                    generated_ids.append(next_token)
-                    now = time.perf_counter()
-                    if len(generated_ids) == 1:
-                        ttft_s = now - t_start
+                if cancel_event is not None and cancel_event.is_set():
+                    finish_reason = "cancelled"
+                    break
 
-                    decoded = self.tokenizer.decode(generated_ids)
-                    if not emitted_text:
-                        decoded = decoded.lstrip()
-
-                    is_last_step = step_idx + 1 >= step_budget
-                    # Wait for complete UTF-8 byte-fallback sequences before emitting.
-                    if (
-                        not decoded.endswith("\ufffd") or is_last_step
-                    ) and len(decoded) > len(emitted_text):
-                        delta = decoded[len(emitted_text) :]
-                        emitted_text = decoded
-                        elapsed_s = max(now - t_start, 1e-6)
-                        yield StreamChunk(
-                            delta=delta,
-                            done=False,
-                            finish_reason=None,
-                            prompt_tokens=len(prompt_ids),
-                            generated_tokens=len(generated_ids),
-                            ttft_s=ttft_s,
-                            elapsed_s=elapsed_s,
-                            tokens_per_sec=len(generated_ids) / elapsed_s,
-                            trimmed_history=trimmed_history,
-                            dropped_turns=dropped_turns,
-                        )
-
-                    if cancel_event is not None and cancel_event.is_set():
-                        finish_reason = "cancelled"
-                        break
-
-                    if not is_last_step:
-                        pos = len(prompt_ids) + len(generated_ids) - 1
-                        logits = self._run_decode_step(next_token, pos)
-                        self._cached_token_ids.append(next_token)
+                if not is_last_step:
+                    pos = len(prompt_ids) + len(generated_ids) - 1
+                    logits = self._run_decode_step(next_token, pos)
+                    self._cached_token_ids.append(next_token)
 
             elapsed_s = max(time.perf_counter() - t_start, 1e-6)
             if not generated_ids and ttft_s == 0.0:
