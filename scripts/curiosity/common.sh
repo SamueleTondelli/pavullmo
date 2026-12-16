@@ -82,10 +82,13 @@ resolve_log_dir() {
         candidate="$(readlink -e "$HOME/cic-team05" 2>/dev/null || true)"
     fi
     if [[ -n "$candidate" && -d "$candidate" && -w "$candidate" ]]; then
-        export LOG_DIR="$candidate/logs/slurm"
-    else
-        export LOG_DIR="$HOME/logs/slurm"
+        local team_slurm="$candidate/logs/slurm"
+        if [[ ( -d "$team_slurm" && -w "$team_slurm" ) || ( ! -e "$team_slurm" && ( ! -e "$candidate/logs" || -w "$candidate/logs" ) ) ]]; then
+            export LOG_DIR="$team_slurm"
+            return 0
+        fi
     fi
+    export LOG_DIR="$HOME/logs/slurm"
 }
 
 cleanup_job_scratch() {
