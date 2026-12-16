@@ -1,0 +1,10 @@
+# Partial preset: ITA-Bench zero-shot cloze, multiple-choice, and translation tasks.
+# Pair with a models config (or --extends baselines_all) and --override 'name=...'
+
+[[suites]]
+name = "itabench_base"
+kind = "itabench"
+tasks = ["itabench_adapt_cloze", "itabench_adapt_mc", "itabench_trans_it-it"]
+num_fewshot = 0
+limit = 0
+log_samples = false

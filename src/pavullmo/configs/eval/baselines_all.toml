@@ -1,0 +1,49 @@
+# Partial preset: All six open-source baseline comparison models.
+
+[[models]]
+id = "minerva-350m"
+backend = "hf"
+role = "baseline"
+path = "SapienzaNLP/Minerva-350M-base-v1.0"
+dtype = "bfloat16"
+batch_size = "auto"
+
+[[models]]
+id = "minerva-1b"
+backend = "hf"
+role = "baseline"
+path = "SapienzaNLP/Minerva-1B-base-v1.0"
+dtype = "bfloat16"
+batch_size = "auto"
+
+[[models]]
+id = "qwen2.5-0.5b"
+backend = "hf"
+role = "baseline"
+path = "Qwen/Qwen2.5-0.5B"
+dtype = "bfloat16"
+batch_size = "auto"
+
+[[models]]
+id = "qwen2.5-1.5b"
+backend = "hf"
+role = "baseline"
+path = "Qwen/Qwen2.5-1.5B"
+dtype = "bfloat16"
+batch_size = "auto"
+
+[[models]]
+id = "smollm2-360m"
+backend = "hf"
+role = "baseline"
+path = "HuggingFaceTB/SmolLM2-360M"
+dtype = "bfloat16"
+batch_size = "auto"
+
+[[models]]
+id = "smollm2-1.7b"
+backend = "hf"
+role = "baseline"
+path = "HuggingFaceTB/SmolLM2-1.7B"
+dtype = "bfloat16"
+batch_size = "auto"

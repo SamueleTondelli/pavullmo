@@ -1,8 +1,47 @@
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from config import ModelConfig
+
+
+def _yarn_find_correction_dim(
+    num_rotations: float,
+    dim: int,
+    base: float,
+    max_position_embeddings: int,
+) -> float:
+    return (
+        dim * math.log(max_position_embeddings / (num_rotations * 2.0 * math.pi))
+    ) / (2.0 * math.log(base))
+
+
+def _yarn_find_correction_range(
+    low_rot: float,
+    high_rot: float,
+    dim: int,
+    base: float,
+    max_position_embeddings: int,
+) -> tuple[int, int]:
+    low = math.floor(
+        _yarn_find_correction_dim(low_rot, dim, base, max_position_embeddings)
+    )
+    high = math.ceil(
+        _yarn_find_correction_dim(high_rot, dim, base, max_position_embeddings)
+    )
+    return max(low, 0), min(high, dim - 1)
+
+
+def _yarn_linear_ramp_mask(low: float, high: float, dim: int) -> torch.Tensor:
+    if low == high:
+        high += 0.001
+    return torch.clamp(
+        (torch.arange(dim, dtype=torch.float32) - low) / (high - low),
+        0.0,
+        1.0,
+    )
 
 
 class RoPE(nn.Module):
@@ -15,9 +54,38 @@ class RoPE(nn.Module):
         self.head_dim = head_dim
 
         # pre-compute RoPE frequencies
-        inv_freq = base ** (
-            -torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim
-        )
+        scaling = config.rope_scaling
+        if scaling.kind == "yarn":
+            scale = seq_len / scaling.original_seq_len
+            pos_freqs = base ** (
+                torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim
+            )
+            inv_freq_extrapolation = 1.0 / pos_freqs
+            inv_freq_interpolation = 1.0 / (scale * pos_freqs)
+            low, high = _yarn_find_correction_range(
+                scaling.beta_fast,
+                scaling.beta_slow,
+                head_dim,
+                base,
+                scaling.original_seq_len,
+            )
+            extrapolation_factor = 1.0 - _yarn_linear_ramp_mask(
+                low, high, head_dim // 2
+            )
+            inv_freq = (
+                inv_freq_interpolation * (1.0 - extrapolation_factor)
+                + inv_freq_extrapolation * extrapolation_factor
+            )
+            mscale = (
+                (1.0 if scale <= 1.0 else 0.1 * math.log(scale) + 1.0)
+                if scaling.attention_factor == "auto"
+                else float(scaling.attention_factor)
+            )
+        else:
+            inv_freq = base ** (
+                -torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim
+            )
+            mscale = 1.0
 
         positions = torch.arange(seq_len, dtype=torch.float32)
         # [seq_len, head_dim / 2]
@@ -27,8 +95,8 @@ class RoPE(nn.Module):
         # [seq_len, head_dim]
         angles = torch.repeat_interleave(angles, 2, dim=-1)
 
-        cos = angles.cos()
-        sin = angles.sin()
+        cos = angles.cos() * mscale
+        sin = angles.sin() * mscale
 
         self.register_buffer("rope_cos", cos, persistent=False)
         self.register_buffer("rope_sin", sin, persistent=False)
@@ -41,7 +109,21 @@ class RoPE(nn.Module):
         x2 = x[..., 1::2]
         return torch.stack((-x2, x1), dim=-1).flatten(-2)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def _select_cos_sin(self, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+        # Reuse pre-cast BF16 tables on the training hot path to avoid per-layer casts.
+        if dtype == torch.bfloat16:
+            return self.rope_cos_bf16, self.rope_sin_bf16
+        if dtype == self.rope_cos.dtype:
+            return self.rope_cos, self.rope_sin
+        return self.rope_cos.to(dtype=dtype), self.rope_sin.to(dtype=dtype)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        position_ids: torch.Tensor | None = None,
+        position_offset: int = 0,
+    ) -> torch.Tensor:
         if x.ndim < 2:
             raise ValueError("RoPE input must have at least two dimensions")
         if x.size(-1) != self.head_dim:
@@ -50,21 +132,35 @@ class RoPE(nn.Module):
             )
 
         sequence_length = x.size(-2)
-        if sequence_length > self.seq_len:
+        cos_table, sin_table = self._select_cos_sin(x.dtype)
+
+        if position_ids is not None:
+            if position_ids.numel() > 0:
+                min_pos = int(position_ids.min().item())
+                max_pos = int(position_ids.max().item())
+                if min_pos < 0 or max_pos >= self.seq_len:
+                    raise ValueError(
+                        f"position_ids [{min_pos}, {max_pos}] outside RoPE limit {self.seq_len}"
+                    )
+            cos = cos_table[position_ids]
+            sin = sin_table[position_ids]
+            if x.ndim >= 3 and position_ids.ndim == 2 and x.size(0) == position_ids.size(0):
+                shape = (position_ids.size(0), *((1,) * (x.ndim - 3)), sequence_length, self.head_dim)
+            else:
+                shape = (*((1,) * (x.ndim - cos.ndim)), *cos.shape)
+            cos = cos.view(shape)
+            sin = sin.view(shape)
+            return x * cos + self._rotate_half(x) * sin
+
+        if position_offset < 0:
+            raise ValueError(f"position_offset must be non-negative, got {position_offset}")
+        if position_offset + sequence_length > self.seq_len:
             raise ValueError(
-                f"sequence length {sequence_length} exceeds RoPE limit {self.seq_len}"
+                f"sequence length {position_offset + sequence_length} exceeds RoPE limit {self.seq_len}"
             )
 
-        # Reuse pre-cast BF16 tables on the training hot path to avoid per-layer casts.
-        if x.dtype == torch.bfloat16:
-            cos = self.rope_cos_bf16[:sequence_length]
-            sin = self.rope_sin_bf16[:sequence_length]
-        elif x.dtype == self.rope_cos.dtype:
-            cos = self.rope_cos[:sequence_length]
-            sin = self.rope_sin[:sequence_length]
-        else:
-            cos = self.rope_cos[:sequence_length].to(dtype=x.dtype)
-            sin = self.rope_sin[:sequence_length].to(dtype=x.dtype)
+        cos = cos_table[position_offset : position_offset + sequence_length]
+        sin = sin_table[position_offset : position_offset + sequence_length]
 
         shape = (*((1,) * (x.ndim - 2)), sequence_length, self.head_dim)
         cos = cos.view(shape)
@@ -103,7 +199,11 @@ class CausalSelfAttention(nn.Module):
         self.embed_dimension = embed_dimension
 
     def project_qkv(
-        self, x: torch.Tensor,
+        self,
+        x: torch.Tensor,
+        *,
+        position_ids: torch.Tensor | None = None,
+        position_offset: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Compute normalized and RoPE-rotated Q, K, V."""
         if self.split_qkv_projections:
@@ -141,9 +241,51 @@ class CausalSelfAttention(nn.Module):
         query = self.q_norm(query)
         key = self.k_norm(key)
 
-        query = self.rope(query)
-        key = self.rope(key)
+        query = self.rope(query, position_ids=position_ids, position_offset=position_offset)
+        key = self.rope(key, position_ids=position_ids, position_offset=position_offset)
         return query, key, value
+
+    def forward_with_cache(
+        self,
+        x: torch.Tensor,
+        *,
+        past_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        position_ids: torch.Tensor | None = None,
+        position_offset: int = 0,
+        attention_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        """Run inference attention with explicit KV cache, leaving training forward untouched."""
+        batch_size = x.size(0)
+        query, key, value = self.project_qkv(
+            x, position_ids=position_ids, position_offset=position_offset
+        )
+        if past_kv is not None:
+            past_key, past_value = past_kv
+            key = torch.cat((past_key, key), dim=-2)
+            value = torch.cat((past_value, value), dim=-2)
+
+        if attention_mask is not None:
+            y = F.scaled_dot_product_attention(
+                query,
+                key,
+                value,
+                attn_mask=attention_mask,
+                dropout_p=0.0,
+                is_causal=False,
+                enable_gqa=self.num_kv_heads != self.num_heads,
+            )
+        else:
+            y = F.scaled_dot_product_attention(
+                query,
+                key,
+                value,
+                attn_mask=None,
+                dropout_p=0.0,
+                is_causal=past_kv is None and query.size(-2) > 1,
+                enable_gqa=self.num_kv_heads != self.num_heads,
+            )
+        y = y.transpose(1, 2).reshape(batch_size, -1, self.embed_dimension)
+        return self.c_proj(y), (key, value)
 
     def forward(self, x):
         batch_size = x.size(0)
@@ -224,6 +366,26 @@ class TransformerBlock(nn.Module):
         x = x + self.attn_residual(x)
         return x + self.ffn_residual(x)
 
+    def forward_with_cache(
+        self,
+        x: torch.Tensor,
+        *,
+        past_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        position_ids: torch.Tensor | None = None,
+        position_offset: int = 0,
+        attention_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        """Run one block during cached autoregressive decoding."""
+        attn_out, next_kv = self.attn.forward_with_cache(
+            self.attn_norm(x),
+            past_kv=past_kv,
+            position_ids=position_ids,
+            position_offset=position_offset,
+            attention_mask=attention_mask,
+        )
+        x = x + self.attn_dropout(self.post_attn_norm(attn_out))
+        return x + self.ffn_residual(x), next_kv
+
 
 class DecoderTransformer(nn.Module):
     def __init__(self, config: ModelConfig):
@@ -293,3 +455,28 @@ class DecoderTransformer(nn.Module):
         if return_hidden:
             return hidden
         return F.linear(hidden, self.embeddings.weight, bias=None)
+
+    def forward_with_cache(
+        self,
+        x: torch.Tensor,
+        *,
+        past_key_values: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
+        position_ids: torch.Tensor | None = None,
+        position_offset: int = 0,
+        attention_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, list[tuple[torch.Tensor, torch.Tensor]]]:
+        """Run inference forward pass returning logits and updated per-layer KV cache."""
+        hidden = self.embeddings(x)
+        next_key_values: list[tuple[torch.Tensor, torch.Tensor]] = []
+        for idx, layer in enumerate(self.layers):
+            past_kv = past_key_values[idx] if past_key_values is not None else None
+            hidden, layer_kv = layer.forward_with_cache(
+                hidden,
+                past_kv=past_kv,
+                position_ids=position_ids,
+                position_offset=position_offset,
+                attention_mask=attention_mask,
+            )
+            next_key_values.append(layer_kv)
+        hidden = self.norm(hidden)
+        return F.linear(hidden, self.embeddings.weight, bias=None), next_key_values

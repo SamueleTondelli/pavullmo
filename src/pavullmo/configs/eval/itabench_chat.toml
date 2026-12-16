@@ -1,0 +1,18 @@
+# Partial preset: ITA-Bench zero-shot chat / instruction-following evaluation suites.
+# Pair with a chat-enabled models config (e.g. --extends baselines_chat_small) and --override 'name=...'
+
+[[suites]]
+name = "itabench_chat_ifeval"
+kind = "itabench"
+tasks = ["itabench_leaderboard_ifeval_it"]
+num_fewshot = 0
+limit = 0
+log_samples = true
+
+[[suites]]
+name = "itabench_chat_gsm8k"
+kind = "itabench"
+tasks = ["itabench_gsm8k_generation_it-it"]
+num_fewshot = 0
+limit = 200
+log_samples = true

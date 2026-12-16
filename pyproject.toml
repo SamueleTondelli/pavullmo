@@ -26,6 +26,15 @@ dependencies = [
 cloud = [
     "modal>=1.5,<2",
 ]
+eval = [
+    "accelerate>=0.34",
+    "immutabledict>=4.2",
+    "langdetect>=1.0.9",
+    "lm-eval>=0.4.8,<0.5",
+    "protobuf>=4.25",
+    "safetensors>=0.4",
+    "transformers>=4.45,<5",
+]
 
 [project.scripts]
 pavullmo = "pavullmo:main"
@@ -49,4 +58,4 @@ requires = ["uv_build>=0.12.2,<0.13.0"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
-module-name = ["pavullmo", "components", "config", "model"]
+module-name = ["pavullmo", "components", "config", "model", "evaluation"]

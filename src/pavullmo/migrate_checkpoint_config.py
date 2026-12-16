@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import os
 import tempfile
 from collections.abc import Mapping
@@ -13,7 +14,7 @@ import torch
 from loguru import logger
 
 from components.checkpoint import FORMAT_VERSION, model_state_from_checkpoint
-from config import ModelConfig
+from config import Config, ModelConfig
 from config.serialization import dump_toml, save_toml
 from model import DecoderTransformer
 
@@ -47,6 +48,13 @@ def legacy_model_config(
                 value = int(value)
             elif field.annotation is float:
                 value = float(value)
+            elif isinstance(field.annotation, type) and issubclass(
+                field.annotation, Config
+            ):
+                parsed = ast.literal_eval(value)
+                if not isinstance(parsed, Mapping):
+                    raise ValueError(f"invalid mapping for {key}: {value!r}")
+                value = parsed
         elif field.annotation is bool and type(value) is int and value in (0, 1):
             value = bool(value)
         settings[name] = value

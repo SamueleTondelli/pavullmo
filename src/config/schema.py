@@ -12,6 +12,34 @@ from pydantic import Field, model_validator
 from .base import Config
 
 
+class RoPEScalingConfig(Config):
+    kind: Literal["none", "yarn"] = "none"
+    original_seq_len: int = Field(default=0, ge=0)
+    beta_fast: float = Field(default=32.0, gt=0)
+    beta_slow: float = Field(default=1.0, gt=0)
+    attention_factor: float | Literal["auto"] = "auto"
+
+    @model_validator(mode="after")
+    def validate_yarn(self) -> Self:
+        if (
+            self.attention_factor != "auto"
+            and float(self.attention_factor) <= 0
+        ):
+            raise ValueError(
+                "model.rope_scaling.attention_factor must be positive or 'auto'"
+            )
+        if self.kind == "yarn":
+            if self.original_seq_len <= 0:
+                raise ValueError(
+                    "model.rope_scaling.original_seq_len must be positive when kind='yarn'"
+                )
+            if self.beta_fast <= self.beta_slow:
+                raise ValueError(
+                    "model.rope_scaling.beta_fast must exceed beta_slow"
+                )
+        return self
+
+
 class ModelConfig(Config):
     vocab_size: int = Field(default=16000, gt=0)
     n_blocks: int = Field(default=12, gt=0)
@@ -22,6 +50,7 @@ class ModelConfig(Config):
     seq_len: int = Field(default=1024, gt=0)
     dropout: float = Field(default=0.0, ge=0, le=1)
     rope_base: float = Field(default=10000.0, gt=0)
+    rope_scaling: RoPEScalingConfig = Field(default_factory=RoPEScalingConfig)
     initialization: Literal["pytorch_default", "olmo", "gpt_scaled"] = "pytorch_default"
     initialization_std: float = Field(default=0.02, gt=0)
     qk_norm: bool = False
@@ -39,6 +68,13 @@ class ModelConfig(Config):
             raise ValueError("each attention head must have an even dimension for RoPE")
         if self.num_kv_heads and self.attn_heads % self.num_kv_heads:
             raise ValueError("model.num_kv_heads must divide model.attn_heads")
+        if (
+            self.rope_scaling.kind == "yarn"
+            and self.rope_scaling.original_seq_len > self.seq_len
+        ):
+            raise ValueError(
+                "model.rope_scaling.original_seq_len must not exceed model.seq_len"
+            )
         return self
 
 

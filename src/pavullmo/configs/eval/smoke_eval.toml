@@ -1,0 +1,9 @@
+# Partial preset: Fast 10-example smoke evaluation on ITA-Bench base tasks.
+
+[[suites]]
+name = "itabench_smoke"
+kind = "itabench"
+tasks = ["itabench_adapt_cloze", "itabench_adapt_mc", "itabench_trans_it-it"]
+num_fewshot = 0
+limit = 10
+log_samples = false

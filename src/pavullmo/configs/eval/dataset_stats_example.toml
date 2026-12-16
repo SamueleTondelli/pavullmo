@@ -1,0 +1,11 @@
+# Example dataset statistics configuration across pretraining, midtraining, and SFT.
+# Supply paths via your own TOML file or --override.
+
+[[datasets]]
+name = "validation_16k"
+stage = "pretraining"
+format = "auto"
+path = "validation_16k"
+source = "pavullmo_validation"
+domain = "italian_mix"
+context_lengths = [1024, 2048]

@@ -1,0 +1,17 @@
+# Partial preset: Full ITA-Bench suite including leaderboard tasks.
+
+[[suites]]
+name = "itabench_base"
+kind = "itabench"
+tasks = ["itabench_adapt_cloze", "itabench_adapt_mc", "itabench_trans_it-it"]
+num_fewshot = 0
+limit = 0
+log_samples = false
+
+[[suites]]
+name = "itabench_leaderboard"
+kind = "itabench"
+tasks = ["itabench_leaderboard_it"]
+num_fewshot = 0
+limit = 0
+log_samples = false

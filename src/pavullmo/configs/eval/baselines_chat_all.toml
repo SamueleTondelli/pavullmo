@@ -1,0 +1,41 @@
+# Partial preset: All four Instruct comparison baselines for chat evaluation.
+
+[[models]]
+id = "qwen2.5-0.5b-instruct"
+backend = "hf"
+role = "baseline"
+path = "Qwen/Qwen2.5-0.5B-Instruct"
+dtype = "bfloat16"
+batch_size = "8"
+max_length = 4096
+apply_chat_template = true
+
+[[models]]
+id = "qwen2.5-1.5b-instruct"
+backend = "hf"
+role = "baseline"
+path = "Qwen/Qwen2.5-1.5B-Instruct"
+dtype = "bfloat16"
+batch_size = "auto"
+max_length = 4096
+apply_chat_template = true
+
+[[models]]
+id = "smollm2-360m-instruct"
+backend = "hf"
+role = "baseline"
+path = "HuggingFaceTB/SmolLM2-360M-Instruct"
+dtype = "bfloat16"
+batch_size = "16"
+max_length = 4096
+apply_chat_template = true
+
+[[models]]
+id = "smollm2-1.7b-instruct"
+backend = "hf"
+role = "baseline"
+path = "HuggingFaceTB/SmolLM2-1.7B-Instruct"
+dtype = "bfloat16"
+batch_size = "auto"
+max_length = 4096
+apply_chat_template = true
