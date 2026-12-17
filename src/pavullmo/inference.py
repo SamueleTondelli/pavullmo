@@ -307,9 +307,7 @@ class ChatEngine:
                 if len(generated_ids) == 1:
                     ttft_s = now - t_start
 
-                decoded = self.tokenizer.decode(generated_ids)
-                if not emitted_text:
-                    decoded = decoded.lstrip()
+                decoded = self.tokenizer.decode(generated_ids).lstrip()
 
                 is_last_step = step_idx + 1 >= step_budget
                 # Wait for complete UTF-8 byte-fallback sequences before emitting.

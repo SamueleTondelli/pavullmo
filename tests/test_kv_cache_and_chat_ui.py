@@ -344,6 +344,49 @@ class StaticKVCacheAndChatUITests(unittest.TestCase):
             self.assertGreaterEqual(len(autocast_states), 4)
             self.assertTrue(all(autocast_states), f"autocast dropped across yield: {autocast_states}")
 
+    def test_stream_reply_does_not_duplicate_first_char_after_leading_newline(self) -> None:
+        torch.manual_seed(17)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tok_path = _train_italian_test_tokenizer(root)
+            sp = spm.SentencePieceProcessor(model_file=str(tok_path))
+            nl_id = sp.piece_to_id("<0x0A>")
+            self.assertGreaterEqual(nl_id, 0)
+            word_ids = sp.encode("Bologna!", out_type=int)
+            self.assertGreaterEqual(len(word_ids), 2)
+
+            cfg = ModelConfig(
+                vocab_size=sp.vocab_size(),
+                n_blocks=1,
+                embed_dim=32,
+                attn_heads=4,
+                num_kv_heads=2,
+                ffn_dim=64,
+                seq_len=64,
+            )
+            model = DecoderTransformer(cfg).eval()
+            engine = ChatEngine(model, sp, torch.device("cpu"), compile_decode=False)
+
+            scripted_ids = [nl_id, *word_ids, sp.eos_id()]
+            scripted_iter = iter(scripted_ids)
+            with patch(
+                "pavullmo.inference.sample_next_token",
+                side_effect=lambda *args, **kwargs: next(scripted_iter),
+            ):
+                chunks = list(
+                    engine.stream_reply(
+                        [{"role": "user", "content": "Dove si trova?"}],
+                        system_prompt="Sei un assistente utile.",
+                        max_new_tokens=len(scripted_ids) + 2,
+                        temperature=0.0,
+                    )
+                )
+
+            expected = sp.decode(scripted_ids[:-1]).strip()
+            streamed = "".join(chunk.delta for chunk in chunks)
+            self.assertEqual(streamed, expected)
+            self.assertFalse(streamed.startswith("BB"))
+
     @unittest.skipUnless(
         torch.cuda.is_available() and torch.cuda.is_bf16_supported(),
         "CUDA with BF16 support required for compiled CUDA graph test",
