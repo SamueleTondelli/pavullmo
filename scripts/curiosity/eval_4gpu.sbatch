@@ -59,13 +59,17 @@ IFS=',' read -r -a GPUS <<< "$CUDA_VISIBLE_DEVICES"
 N_GPUS="${#GPUS[@]}"
 
 # Load optional read-only HF token without failing for public benchmarks/models.
-HF_TOKEN_FILE="${HF_TOKEN_FILE:-$HOME/.secrets/hf_token}"
-if [[ -z "${HF_TOKEN:-}" && -z "${HUGGING_FACE_HUB_TOKEN:-}" && -f "$HF_TOKEN_FILE" ]]; then
-    mode="$(stat -c '%a' "$HF_TOKEN_FILE")"
-    if [[ "$mode" == "600" || "$mode" == "400" ]]; then
-        HF_TOKEN="$(<"$HF_TOKEN_FILE")"
-        export HF_TOKEN
-    fi
+if [[ -z "${HF_TOKEN:-}" && -z "${HUGGING_FACE_HUB_TOKEN:-}" ]]; then
+    for candidate in "${HF_TOKEN_FILE:-$HOME/.secrets/hf_token}" "$HOME/.cache/huggingface/token" "$HOME/.huggingface/token"; do
+        if [[ -f "$candidate" ]]; then
+            mode="$(stat -c '%a' "$candidate")"
+            if [[ "$mode" == "600" || "$mode" == "400" ]]; then
+                HF_TOKEN="$(tr -d '\r\n' <"$candidate")"
+                export HF_TOKEN
+                break
+            fi
+        fi
+    done
 fi
 
 BENCHMARKS_DIR="${BENCHMARKS_DIR:-$CURIOSITY_TEAM_DIR/benchmarks}"
