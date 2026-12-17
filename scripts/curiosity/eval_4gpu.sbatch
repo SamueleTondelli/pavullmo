@@ -349,13 +349,22 @@ for model in cfg.models:
         AutoTokenizer.from_pretrained(model.path, **kwargs)
         AutoModelForCausalLM.from_pretrained(model.path, **kwargs)
 
-tasks = [t for s in cfg.suites if s.kind in ("itabench", "lm_eval") for t in s.tasks]
-if tasks:
+suite_task_sets = []
+seen_task_sets = set()
+for s in cfg.suites:
+    if s.kind not in ("itabench", "lm_eval") or not s.tasks:
+        continue
+    key = tuple(dict.fromkeys(s.tasks))
+    if key not in seen_task_sets:
+        seen_task_sets.add(key)
+        suite_task_sets.append((s.name, list(key)))
+if suite_task_sets:
     itabench_dir = Path(cfg.runtime.benchmarks_dir) / "ita-bench" / "tasks"
-    print(f"Prefetching task datasets: {tasks}", flush=True)
     with _relative_yaml_function_compat():
         tm = TaskManager(include_path=str(itabench_dir)) if itabench_dir.is_dir() else TaskManager()
-        get_task_dict(tasks, tm)
+        for suite_name, suite_tasks in suite_task_sets:
+            print(f"Prefetching task datasets for suite '{suite_name}': {suite_tasks}", flush=True)
+            get_task_dict(suite_tasks, tm)
 
 out_path.write_text(json.dumps({"name": cfg.name, "output_dir": cfg.runtime.output_dir}), encoding="utf-8")
 PY
