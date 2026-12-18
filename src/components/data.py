@@ -18,36 +18,87 @@ from config import PretrainingConfig
 class EpochBatchSampler(Sampler[list[int]]):
     """Recreate shuffles with a consumed-batch cursor independent of prefetch."""
 
-    def __init__(self, dataset_size: int, batch_size: int, seed: int):
+    def __init__(
+        self,
+        dataset_size: int,
+        batch_size: int,
+        seed: int,
+        *,
+        rank: int = 0,
+        world_size: int = 1,
+    ):
+        if world_size <= 0 or not 0 <= rank < world_size:
+            raise ValueError(f"invalid sampler rank/world_size: {rank}/{world_size}")
         self.dataset_size = dataset_size
         self.batch_size = batch_size
         self.seed = seed
+        self.rank = rank
+        self.world_size = world_size
+        self.step_blocks = batch_size * world_size
+        self.total_batches = dataset_size // self.step_blocks
         self.epoch = 0
         self.start_batch = 0
 
     def set_epoch(self, epoch: int, start_batch: int = 0) -> None:
-        if epoch < 0 or not 0 <= start_batch <= self.dataset_size // self.batch_size:
+        if epoch < 0 or not 0 <= start_batch <= self.total_batches:
             raise ValueError("invalid training data cursor")
         self.epoch = epoch
         self.start_batch = start_batch
 
     def __len__(self) -> int:
-        return self.dataset_size // self.batch_size - self.start_batch
+        return self.total_batches - self.start_batch
 
     def __iter__(self) -> Iterator[list[int]]:
         generator = torch.Generator().manual_seed(self.seed + self.epoch)
         indices = torch.randperm(self.dataset_size, generator=generator).tolist()
-        for batch in range(self.start_batch, self.dataset_size // self.batch_size):
+        for batch in range(self.start_batch, self.total_batches):
+            start = batch * self.step_blocks + self.rank * self.batch_size
+            yield indices[start : start + self.batch_size]
+
+
+class ValidationBatchSampler(Sampler[list[int]]):
+    """Ordered validation batches, sharded by rank stride and retaining partial tails."""
+
+    def __init__(
+        self,
+        dataset_size: int,
+        batch_size: int,
+        *,
+        rank: int = 0,
+        world_size: int = 1,
+    ):
+        if world_size <= 0 or not 0 <= rank < world_size:
+            raise ValueError(f"invalid sampler rank/world_size: {rank}/{world_size}")
+        self.dataset_size = dataset_size
+        self.batch_size = batch_size
+        self.rank = rank
+        self.world_size = world_size
+        self.total_batches = (dataset_size + batch_size - 1) // batch_size
+
+    def __len__(self) -> int:
+        if self.rank >= self.total_batches:
+            return 0
+        return (self.total_batches - self.rank + self.world_size - 1) // self.world_size
+
+    def __iter__(self) -> Iterator[list[int]]:
+        for batch in range(self.rank, self.total_batches, self.world_size):
             start = batch * self.batch_size
-            yield indices[start:start + self.batch_size]
+            yield list(range(start, min(start + self.batch_size, self.dataset_size)))
 
 
-class TokenBlockDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
+class TokenBlockDataset(Dataset[Any]):
     """Non-overlapping next-token blocks over sharded uint16 token data."""
 
-    def __init__(self, artifact_dir: Path, sequence_length: int) -> None:
+    def __init__(
+        self,
+        artifact_dir: Path,
+        sequence_length: int,
+        *,
+        compact: bool = False,
+    ) -> None:
         if sequence_length <= 0:
             raise ValueError("sequence_length must be positive")
+        self.compact = compact
 
         metadata_path = artifact_dir / "metadata.json"
         if not metadata_path.is_file():
@@ -77,9 +128,33 @@ class TokenBlockDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         self._mapped_shards: dict[int, torch.Tensor] = {}
 
         total_tokens = 0
+        artifact_root = artifact_dir.resolve()
+        if artifact_dir.is_symlink():
+            raise ValueError(f"refusing symlink artifact directory: {artifact_dir}")
+        if metadata_path.is_symlink():
+            raise ValueError(f"refusing symlink artifact metadata: {metadata_path}")
         for shard in self.metadata.get("shards", []):
-            path = artifact_dir / shard["file"]
-            token_count = int(shard["tokens"])
+            filename = shard.get("file")
+            if (
+                not isinstance(filename, str)
+                or not filename
+                or filename in {".", ".."}
+                or Path(filename).name != filename
+                or "/" in filename
+                or "\\" in filename
+            ):
+                raise ValueError(f"invalid dataset shard filename: {filename!r}")
+            path = artifact_dir / filename
+            if path.is_symlink():
+                raise ValueError(f"refusing symlink dataset shard: {path}")
+            if path.resolve().parent != artifact_root:
+                raise ValueError(f"dataset shard escapes artifact directory: {path}")
+            raw_tokens = shard.get("tokens")
+            if isinstance(raw_tokens, bool) or not isinstance(raw_tokens, int):
+                raise ValueError(f"invalid shard token count for {path}: {raw_tokens!r}")
+            token_count = raw_tokens
+            if token_count <= 0:
+                raise ValueError(f"dataset shard {path} must contain at least one token, got {token_count}")
             expected_bytes = token_count * torch.uint16.itemsize
             if not path.is_file():
                 raise FileNotFoundError(f"dataset shard not found: {path}")
@@ -140,7 +215,7 @@ class TokenBlockDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
             self._mapped_shards[index] = shard
         return shard
 
-    def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor]:
+    def __getitem__(self, index: int) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         if index < 0:
             index += self.block_count
         if index < 0 or index >= self.block_count:
@@ -163,7 +238,10 @@ class TokenBlockDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
             remaining -= take
             shard_index += 1
 
-        tokens = (pieces[0] if len(pieces) == 1 else torch.cat(pieces)).to(torch.long)
+        raw = pieces[0] if len(pieces) == 1 else torch.cat(pieces)
+        if self.compact:
+            return raw.clone() if len(pieces) == 1 else raw
+        tokens = raw.to(torch.long)
         return tokens[:-1], tokens[1:]
 
 
@@ -181,17 +259,33 @@ def _loader_options(config: PretrainingConfig, generator: torch.Generator) -> di
     return options
 
 
-class TrainDataLoader(DataLoader[tuple[torch.Tensor, torch.Tensor]]):
+class TrainDataLoader(DataLoader[Any]):
     """Shuffled full batches with a reproducible, explicit consumed-batch cursor."""
 
-    def __init__(self, dataset_path: str | Path, config: PretrainingConfig):
-        dataset = TokenBlockDataset(Path(dataset_path).expanduser(), config.model.seq_len)
+    def __init__(
+        self,
+        dataset_path: str | Path,
+        config: PretrainingConfig,
+        *,
+        rank: int = 0,
+        world_size: int = 1,
+        compact: bool = False,
+    ):
+        dataset = TokenBlockDataset(
+            Path(dataset_path).expanduser(), config.model.seq_len, compact=compact,
+        )
         if dataset.evaluation_starts is not None:
             raise ValueError("the fixed validation sample must not be used as training data")
-        if len(dataset) < config.training.batch_size * config.training.grad_accum_steps:
+        if len(dataset) < config.training.batch_size * world_size * config.training.grad_accum_steps:
             raise ValueError("training dataset is too small for one optimizer step")
-        generator = torch.Generator().manual_seed(config.training.seed)
-        sampler = EpochBatchSampler(len(dataset), config.training.batch_size, config.training.seed)
+        generator = torch.Generator().manual_seed(config.training.seed + rank)
+        sampler = EpochBatchSampler(
+            len(dataset),
+            config.training.batch_size,
+            config.training.seed,
+            rank=rank,
+            world_size=world_size,
+        )
         super().__init__(
             dataset, batch_sampler=sampler, **_loader_options(config, generator),
         )
@@ -202,11 +296,21 @@ class TrainDataLoader(DataLoader[tuple[torch.Tensor, torch.Tensor]]):
         self.batch_sampler.set_epoch(epoch, start_batch)
 
 
-class ValidationDataLoader(DataLoader[tuple[torch.Tensor, torch.Tensor]]):
+class ValidationDataLoader(DataLoader[Any]):
     """Ordered validation batches, including the final partial batch."""
 
-    def __init__(self, dataset_path: str | Path, config: PretrainingConfig):
-        dataset = TokenBlockDataset(Path(dataset_path).expanduser(), config.model.seq_len)
+    def __init__(
+        self,
+        dataset_path: str | Path,
+        config: PretrainingConfig,
+        *,
+        rank: int = 0,
+        world_size: int = 1,
+        compact: bool = False,
+    ):
+        dataset = TokenBlockDataset(
+            Path(dataset_path).expanduser(), config.model.seq_len, compact=compact,
+        )
         if dataset.evaluation_starts is not None:
             required_batches = (len(dataset) + config.training.batch_size - 1) // config.training.batch_size
             if config.evaluation.steps < required_batches:
@@ -214,9 +318,15 @@ class ValidationDataLoader(DataLoader[tuple[torch.Tensor, torch.Tensor]]):
                     f"evaluation.steps must be at least {required_batches} to evaluate "
                     "the complete fixed stratified sample"
                 )
-        generator = torch.Generator().manual_seed(config.training.seed)
+        generator = torch.Generator().manual_seed(config.training.seed + rank)
+        sampler = ValidationBatchSampler(
+            len(dataset),
+            config.training.batch_size,
+            rank=rank,
+            world_size=world_size,
+        )
         super().__init__(
-            dataset, batch_size=config.training.batch_size, shuffle=False,
-            drop_last=False, **_loader_options(config, generator),
+            dataset, batch_sampler=sampler, **_loader_options(config, generator),
         )
         logger.info("Loaded validation artifact {} ({} tokens)", dataset_path, dataset.total_tokens)
+

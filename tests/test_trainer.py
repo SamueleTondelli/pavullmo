@@ -21,7 +21,8 @@ import torch
 from config import PretrainingConfig
 from config.serialization import dump_toml
 from components.checkpoint import CheckpointManager
-from components.pretraining_trainer import PretrainingTrainer
+from components.pretraining_trainer import PretrainingTrainer, _matches_training_signature
+from pavullmo import generate
 
 
 class TrainerTests(unittest.TestCase):
@@ -102,8 +103,7 @@ class TrainerTests(unittest.TestCase):
         iterator = iter(trainer.train_loader)
         trainer.model.zero_grad(set_to_none=True)
         for _ in range(trainer.config.training.grad_accum_steps):
-            inputs, targets = next(iterator)
-            inputs, targets = inputs.to(trainer.device), targets.to(trainer.device)
+            inputs, targets = trainer._unpack_batch(next(iterator))
             with torch.autocast(trainer.device.type, dtype=torch.bfloat16, enabled=trainer.device.type == "cuda"):
                 loss = torch.nn.functional.cross_entropy(trainer.train_model(inputs).flatten(0, 1), targets.flatten())
             (loss / trainer.config.training.grad_accum_steps).backward()
@@ -142,7 +142,8 @@ class TrainerTests(unittest.TestCase):
         })
         with patch("components.generic_trainer.torch.compile", side_effect=lambda model, **kwargs: model) as compile:
             trainer = self.trainer(config)
-        compile.assert_called_once_with(trainer.model, mode="reduce-overhead", dynamic=False)
+        compile.assert_any_call(trainer.model, mode="reduce-overhead", dynamic=False)
+        self.assertEqual(compile.call_count, 2)
 
     def test_constructor_rejects_incompatible_artifacts_and_horizons(self):
         with self.assertRaisesRegex(ValueError, "unknown override path"):
@@ -161,12 +162,67 @@ class TrainerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "vocabulary"):
             self.trainer()
 
+    def test_midtraining_fresh_state_and_independent_resume(self):
+        base = self.trainer()
+        self.update(base)
+        path = base.save_checkpoint()
+        self.artifact("long", 257)
+        config = self.config().with_overrides({
+            "name": "long", "init.base_checkpoint": str(base.run_dir),
+            "model.seq_len": 16, "model.rope_scaling.kind": "yarn",
+            "model.rope_scaling.original_seq_len": 8, "train_dataset.path": "long",
+            "optimizer.lr": 0.0001, "training.max_steps": 3, "training.seed": 123,
+        })
+        trainer = self.trainer(config)
+        self.assertEqual(trainer.source_checkpoint, str(path))
+        self.assert_state_equal(base.model.state_dict(), trainer.model.state_dict())
+        self.assertEqual((trainer.global_step, trainer.next_batch, trainer.tokens_seen), (0, 0, 0))
+        self.assertEqual(trainer.total_steps, 3)
+        self.assertFalse(trainer.optimizer.optimizers["adamw"].state)
+        self.assertEqual(trainer.optimizer.schedulers["adamw"].last_epoch, 0)
+        with self.stop_at(trainer, 1):
+            trainer.train()
+        extended = trainer.checkpoints.latest_checkpoint
+        self.assertEqual(CheckpointManager.read(extended)["source_checkpoint"], str(path))
+        path.unlink()
+        loaded, _, context = generate.load_model(trainer.run_dir, torch.device("cpu"))
+        self.assertEqual(context, 16)
+        inputs = torch.arange(16).unsqueeze(0)
+        torch.testing.assert_close(loaded(inputs), trainer.model.eval()(inputs), rtol=0, atol=0)
+        trainer.model.train()
+        with self.assertRaisesRegex(ValueError, "training settings differ"):
+            self.resume(extended, overrides={"model.rope_scaling.kind": "linear"})
+        restored = self.resume(extended)
+        self.assertEqual(restored.global_step, 1)
+        restored.train()
+        self.assertEqual(restored.global_step, 3)
+        self.assertEqual(restored.tokens_seen, 3 * 2 * 2 * 16)
+
+    def test_weights_only_initialization_and_architecture_checks(self):
+        base = self.trainer(self.config().with_overrides({"checkpoint.save_training_state": False}))
+        self.update(base)
+        path = base.save_checkpoint()
+        config = self.config().with_overrides({
+            "init.base_checkpoint": str(path), "model.seq_len": 16, "model.rope_base": 50000.0,
+        })
+        with self.assertRaisesRegex(ValueError, "new run name"):
+            self.trainer(config)
+        with self.assertRaisesRegex(ValueError, "attn_heads"):
+            self.trainer(config.with_overrides({"name": "bad", "model.attn_heads": 2}))
+        self.assertFalse((base.output_dir / "bad").exists())
+        trainer = self.trainer(config.with_overrides({"name": "extended"}))
+        self.assert_state_equal(base.model.state_dict(), trainer.model.state_dict())
+        self.assertEqual(trainer.global_step, 0)
+
     def test_resume_migrates_old_data_config_and_preserves_next_update(self):
         trainer = self.trainer()
         self.update(trainer)
         path = trainer.save_checkpoint()
         payload = CheckpointManager.read(path)
         legacy = trainer.config.to_dict()
+        legacy.pop("init")
+        legacy["model"].pop("rope_scaling")
+        payload["trainer_state"]["training_signature"]["model"].pop("rope_scaling")
         legacy["data"] = {"train": legacy.pop("train_dataset")["path"],
                           "validation": legacy.pop("validation_dataset")["path"]}
         payload["config_toml"] = dump_toml(legacy)
@@ -346,14 +402,15 @@ class TrainerTests(unittest.TestCase):
             CheckpointManager.read(bad)
 
     def stop_at(self, trainer, step):
-        write = trainer.writer.add_scalar
+        original_update = trainer._update
 
-        def log(name, value, global_step, *args, **kwargs):
-            write(name, value, global_step, *args, **kwargs)
-            if name == "train/loss" and global_step == step:
+        def hooked_update(iterator):
+            metrics = original_update(iterator)
+            if trainer.global_step == step:
                 trainer.request_stop()
+            return metrics
 
-        return patch.object(trainer.writer, "add_scalar", side_effect=log)
+        return patch.object(trainer, "_update", side_effect=hooked_update)
 
     def test_train_completes_logs_validates_and_records_resolved_toml_once(self):
         from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
@@ -556,7 +613,7 @@ class TrainerTests(unittest.TestCase):
         })
         reference = self.trainer(config)
         reference.train_loader.set_epoch(0)
-        batches = list(islice(iter(reference.train_loader), 2))
+        batches = [reference._unpack_batch(b) for b in islice(iter(reference.train_loader), 2)]
         inputs, targets = [torch.cat(parts) for parts in zip(*batches)]
         logits = reference.model(inputs)
         loss = torch.nn.functional.cross_entropy(logits.flatten(0, 1), targets.flatten())
@@ -594,7 +651,7 @@ class TrainerTests(unittest.TestCase):
     def test_validation_weights_partial_batch_restores_mode_and_limits_batches(self):
         self.artifact("odd-validation", 41)  # Five sequences, batches of 2, 2, 1.
         trainer = self.trainer(self.config().with_overrides({"validation_dataset.path": "odd-validation"}))
-        batches = list(trainer.validation_loader)
+        batches = [trainer._unpack_batch(b) for b in trainer.validation_loader]
         trainer.model.eval()
         with torch.no_grad():
             expected = sum(torch.nn.functional.cross_entropy(
@@ -618,11 +675,11 @@ class TrainerTests(unittest.TestCase):
         handlers = {signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM)}
         forward = trainer.train_model.forward
 
-        def stop_during_forward(inputs):
+        def stop_during_forward(x, **kwargs):
             signal.raise_signal(signal.SIGTERM)
             with self.assertRaisesRegex(RuntimeError, "completed optimizer"):
                 trainer.checkpoints.save(trainer)
-            return forward(inputs)
+            return forward(x, **kwargs)
 
         with patch.object(trainer.train_model, "forward", side_effect=stop_during_forward):
             trainer.train()
@@ -639,8 +696,9 @@ class TrainerTests(unittest.TestCase):
                 path = trainer.save_checkpoint()
                 before = path.read_bytes()
                 if failure == "loss":
-                    def nonfinite(inputs):
-                        return torch.full((*inputs.shape, 32), float("nan"), requires_grad=True)
+                    def nonfinite(x, **kwargs):
+                        width = trainer.config.model.embed_dim if kwargs.get("return_hidden") else 32
+                        return torch.full((*x.shape, width), float("nan"), requires_grad=True)
                     mocked = patch.object(trainer.train_model, "forward", side_effect=nonfinite)
                     error = FloatingPointError
                 elif failure == "gradients":
@@ -670,6 +728,171 @@ class TrainerTests(unittest.TestCase):
             trainer.train()
         self.assertEqual(mark.call_count, 4)
 
+    def test_compiled_single_gpu_skips_grad_clone_without_accumulation(self):
+        cases = (
+            ("default", 1, True),
+            ("default", 2, True),
+            ("reduce-overhead", 1, True),
+            ("reduce-overhead", 2, False),
+        )
+        for compile_mode, accum, expect_same_grad_object in cases:
+            with self.subTest(compile_mode=compile_mode, grad_accum_steps=accum):
+                with patch("components.generic_trainer.torch.compile", side_effect=lambda model, **kwargs: model):
+                    trainer = self.trainer(self.config().with_overrides({
+                        "name": f"clone-check-{compile_mode}-{accum}",
+                        "runtime.compile_model": True,
+                        "runtime.compile_mode": compile_mode,
+                        "training.grad_accum_steps": accum,
+                        "training.max_steps": 1,
+                        "optimizer.schedule.warmup_steps": 0,
+                    }))
+                captured: list[torch.Tensor] = []
+                hook = trainer.model.embeddings.weight.register_post_accumulate_grad_hook(
+                    lambda parameter: captured.append(parameter.grad)
+                )
+                self.addCleanup(hook.remove)
+                grad_at_step: list[torch.Tensor | None] = []
+                original_step = trainer.optimizer.step_optimizer
+
+                def record_step(*, nvtx: bool = False):
+                    grad_at_step.append(trainer.model.embeddings.weight.grad)
+                    original_step(nvtx=nvtx)
+
+                with patch.object(trainer.optimizer, "step_optimizer", side_effect=record_step):
+                    trainer.train()
+
+                self.assertEqual(len(captured), accum)
+                self.assertEqual(len(grad_at_step), 1)
+                if expect_same_grad_object:
+                    self.assertIs(captured[0], grad_at_step[0])
+                else:
+                    self.assertIsNot(captured[0], grad_at_step[-1])
+                    self.assertIs(captured[1], grad_at_step[0])
+
+    def test_from_checkpoint_defers_config_and_tensorboard_until_state_validates(self):
+        trainer = self.trainer(self.config().with_overrides({"training.max_steps": 4}))
+        self.update(trainer)
+        checkpoint_path = trainer.save_checkpoint()
+        trainer.close()
+
+        target_run_dir = self.root / "runs/deferred-check"
+        target_run_dir.mkdir(parents=True)
+        sentinel_config = target_run_dir / "config.toml"
+        sentinel_config.write_text('name = "sentinel"\n', encoding="utf-8")
+
+        corrupt_path = self.root / "corrupt_state.pt"
+        payload = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+        payload["trainer_state"]["progress"]["global_step"] = 999
+        torch.save(payload, corrupt_path)
+
+        with patch("components.pretraining_trainer.PretrainingTrainer.close", autospec=True, side_effect=PretrainingTrainer.close) as close_spy:
+            with self.assertRaises(ValueError):
+                PretrainingTrainer.from_checkpoint(corrupt_path, overrides={"name": "deferred-check"})
+            self.assertEqual(close_spy.call_count, 1)
+
+        self.assertEqual(sentinel_config.read_text(encoding="utf-8"), 'name = "sentinel"\n')
+        self.assertFalse((target_run_dir / "tensorboard").exists())
+
+        with patch.object(PretrainingTrainer, "load_state_dict", side_effect=KeyboardInterrupt):
+            with patch("components.pretraining_trainer.PretrainingTrainer.close", autospec=True, side_effect=PretrainingTrainer.close) as close_spy:
+                with self.assertRaises(KeyboardInterrupt):
+                    PretrainingTrainer.from_checkpoint(checkpoint_path, overrides={"name": "deferred-check"})
+                self.assertEqual(close_spy.call_count, 1)
+
+        self.assertEqual(sentinel_config.read_text(encoding="utf-8"), 'name = "sentinel"\n')
+        self.assertFalse((target_run_dir / "tensorboard").exists())
+
+    def test_diagnostics_momentum_eos_and_hessian_logging_and_resume_parity(self):
+        import math
+        from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+
+        for optimizer in ("adamw", "muon_adamw"):
+            for dropout in (0.0, 0.2):
+                with self.subTest(optimizer=optimizer, dropout=dropout):
+                    config = self.config(optimizer, "wsd").with_overrides({
+                        "name": f"eos-{optimizer}-{dropout}",
+                        "model.dropout": dropout,
+                        "model.split_qkv_projections": True,
+                        "training.max_steps": 5,
+                        "evaluation.interval_steps": 5,
+                        "checkpoint.interval_steps": 0,
+                        "logging.diagnostics_interval": 2,
+                        "logging.eos_probe_interval": 2,
+                        "logging.hessian_probe_interval": 2,
+                        "logging.hessian_power_iters": 4,
+                        "logging.hessian_probe_batch_size": 2,
+                    })
+                    baseline = self.trainer(config)
+                    baseline.train()
+                    expected = copy.deepcopy(baseline.state_dict())
+
+                    interrupted = self.trainer(config)
+                    with self.stop_at(interrupted, 2):
+                        interrupted.train()
+                    restored = self.resume(interrupted.checkpoints.latest_checkpoint)
+                    restored.train()
+                    self.assert_state_equal(expected, restored.state_dict())
+
+                    events = EventAccumulator(str(baseline.run_dir / "tensorboard"), size_guidance={"scalars": 0}).Reload()
+                    tags = set(events.Tags()["scalars"])
+                    required = {
+                        "optimizer/all/update_norm",
+                        "optimizer/all/angular_step",
+                        "optimizer/all/first_order_descent",
+                        "optimizer/adamw/update_norm",
+                        "parameter_groups/embeddings/update_norm",
+                        "parameter_groups/attention_qkv/update_norm",
+                        "momentum/adamw/exp_avg_norm",
+                        "momentum/adamw/exp_avg_sq_rms",
+                        "momentum/adamw/snr_rms",
+                        "diagnostics/consecutive_grad_cosine",
+                        "diagnostics/consecutive_update_cosine",
+                        "eos/same_batch_loss_before",
+                        "eos/same_batch_loss_after",
+                        "eos/taylor_overshoot_ratio",
+                        "eos/directional_sharpness",
+                        "eos/preconditioned_directional_sharpness",
+                        "eos/hessian_lambda_max",
+                        "eos/hessian_adamw_precond_lambda_max",
+                        "eos/adamw_aeos_threshold",
+                        "eos/adamw_precond_sharpness_ratio",
+                    }
+                    if optimizer == "muon_adamw":
+                        required |= {
+                            "optimizer/muon/angular_step",
+                            "momentum/muon/momentum_norm",
+                            "momentum/muon/grad_momentum_cosine",
+                            "momentum/muon/grad_nesterov_cosine",
+                            "momentum/muon/consecutive_update_cosine",
+                            "eos/optimizers/muon/directional_sharpness",
+                            "eos/hessian_muon_lambda_max",
+                        }
+                    self.assertTrue(required <= tags, f"Missing tags: {sorted(required - tags)}")
+                    for tag in required:
+                        vals = [e.value for e in events.Scalars(tag)]
+                        self.assertTrue(vals and all(math.isfinite(v) for v in vals), tag)
+
+    def test_older_checkpoint_without_decay_embeddings_resumes(self):
+        trainer = self.trainer(self.config("muon_adamw"))
+        self.update(trainer)
+        path = trainer.save_checkpoint()
+        payload = CheckpointManager.read(path)
+        old_config = trainer.config.to_dict()
+        old_config["optimizer"]["adamw"].pop("decay_embeddings", None)
+        payload["config_toml"] = dump_toml(old_config)
+        payload["trainer_state"]["training_signature"]["optimizer"]["adamw"].pop("decay_embeddings", None)
+        torch.save(payload, path)
+
+        self.update(trainer)
+        expected = copy.deepcopy(trainer.state_dict())
+
+        restored = self.resume(path)
+        self.assertFalse(restored.config.optimizer.adamw.decay_embeddings)
+        self.update(restored)
+        self.assert_state_equal(expected, restored.state_dict())
+        with self.assertRaisesRegex(ValueError, "training settings"):
+            self.resume(path, overrides={"optimizer.adamw.decay_embeddings": True})
+
 
 @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.is_bf16_supported(), "requires BF16 CUDA")
 class TrainerCudaTests(unittest.TestCase):
@@ -684,12 +907,24 @@ class TrainerCudaTests(unittest.TestCase):
             self.root = Path(directory)
             self.artifact("train", 129)
             self.artifact("validation", 65)
-            for compiled in (False, True):
-                with self.subTest(compiled=compiled):
+            for compiled, compile_mode, grad_accum_steps in (
+                (False, "default", 2),
+                (True, "reduce-overhead", 2),
+                (True, "reduce-overhead", 1),
+            ):
+                with self.subTest(
+                    compiled=compiled,
+                    compile_mode=compile_mode,
+                    grad_accum_steps=grad_accum_steps,
+                ):
                     config = self.config("muon_adamw").with_overrides({
-                        "name": f"cuda-{compiled}", "training.max_steps": 5,
-                        "evaluation.interval_steps": 2, "optimizer.adamw.fused": True,
-                        "runtime.compile_model": compiled, "runtime.compile_mode": "reduce-overhead",
+                        "name": f"cuda-{compiled}-{grad_accum_steps}",
+                        "training.grad_accum_steps": grad_accum_steps,
+                        "training.max_steps": 5,
+                        "evaluation.interval_steps": 2,
+                        "optimizer.adamw.fused": True,
+                        "runtime.compile_model": compiled,
+                        "runtime.compile_mode": compile_mode,
                     })
                     with PretrainingTrainer(config) as baseline:
                         baseline.train()
@@ -718,6 +953,132 @@ class TrainerCudaTests(unittest.TestCase):
                     self.update(restored)
                     self.assert_state_equal(expected, restored.state_dict())
                     self.assertTrue(all(p.dtype == torch.float32 for p in restored.model.parameters()))
+
+
+class TelemetryAndToolsTests(unittest.TestCase):
+    def test_legacy_training_signature_compatibility_and_activation_probe_logging(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            train_dir = root / "datasets" / "train"
+            val_dir = root / "datasets" / "validation"
+            for folder, token_count in ((train_dir, 129), (val_dir, 65)):
+                folder.mkdir(parents=True)
+                tokens = [(idx % 28) + 2 for idx in range(token_count)]
+                for idx in range(0, len(tokens), 4):
+                    tokens[idx] = 1
+                (folder / "tokens-0000.bin").write_bytes(struct.pack(f"<{len(tokens)}H", *tokens))
+                (folder / "metadata.json").write_text(json.dumps({
+                    "storage": {"dtype": "uint16", "endianness": "little", "layout": "flat_token_stream"},
+                    "token_count": token_count,
+                    "tokenizer": {"vocab_size": 32, "sha256": "tok-sha"},
+                    "shards": [{"file": "tokens-0000.bin", "tokens": token_count, "sha256": "s-sha"}],
+                }))
+            cfg = PretrainingConfig.from_dict({
+                "name": "act-probe",
+                "model": {
+                    "vocab_size": 32, "n_blocks": 2, "embed_dim": 16, "attn_heads": 4,
+                    "ffn_dim": 32, "seq_len": 8, "qk_norm": True, "split_qkv_projections": True,
+                },
+                "optimizer": {"kind": "muon_adamw", "lr": 0.01, "adamw": {"fused": False, "weight_decay": 0.0}, "schedule": {"warmup_steps": 1}},
+                "training": {"batch_size": 2, "max_steps": 3, "seed": 11},
+                "evaluation": {"interval_steps": 3, "steps": 2},
+                "runtime": {
+                    "dataset_dir": str(root / "datasets"), "output_dir": str(root / "runs"),
+                    "runs_csv": str(root / "runs.csv"), "num_workers": 0, "pin_memory": False, "compile_model": False,
+                },
+                "logging": {
+                    "diagnostics_interval": 1, "eos_probe_interval": 0,
+                    "hessian_probe_interval": 0, "activation_probe_interval": 1,
+                    "activation_probe_batch_size": 2,
+                },
+                "train_dataset": {"path": "train"},
+                "validation_dataset": {"path": "validation"},
+            })
+
+            # Legacy checkpoint signature missing new fields must still match default config.
+            legacy_sig = PretrainingConfig.from_dict(cfg.to_dict())
+            legacy_sig_dict = {
+                name: getattr(legacy_sig, name).to_dict()
+                for name in ("model", "optimizer", "training", "evaluation")
+            }
+            for k in ("residual_kind", "attnres_blocks", "mhc_streams", "mhc_sinkhorn_iters"):
+                legacy_sig_dict["model"].pop(k, None)
+            legacy_sig_dict["optimizer"]["muon"].pop("hyperball", None)
+            self.assertTrue(_matches_training_signature(legacy_sig_dict, cfg))
+
+            with patch("components.generic_trainer._select_device", return_value=torch.device("cpu")):
+                with PretrainingTrainer(cfg) as trainer:
+                    trainer.train()
+
+            from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+            ea = EventAccumulator(str(root / "runs/act-probe/tensorboard"), size_guidance={"scalars": 0}).Reload()
+            tags = set(ea.Tags().get("scalars", []))
+            for expected_tag in (
+                "gradient_groups/qk_norm",
+                "gradient_groups/block_norm",
+                "gradient_groups/final_norm",
+                "invariances/attention_qkv/grad_x_weight_norm",
+                "activation/residual_growth_ratio",
+                "coord_check/step_delta_h_ratio_mean",
+                "coord_check/cum_delta_h_ratio_mean",
+                "attention/max_logit_global",
+                "attention/sink_pos0_mean",
+            ):
+                self.assertIn(expected_tag, tags)
+
+    def test_sync_interval_with_off_grid_activation_and_hessian_probes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, token_count in (("train", 640), ("validation", 128)):
+                folder = root / "datasets" / name
+                folder.mkdir(parents=True, exist_ok=True)
+                tokens = [(i * 7 + 3) % 32 for i in range(token_count)]
+                (folder / "tokens-0000.bin").write_bytes(struct.pack(f"<{len(tokens)}H", *tokens))
+                (folder / "metadata.json").write_text(json.dumps({
+                    "storage": {"dtype": "uint16", "endianness": "little", "layout": "flat_token_stream"},
+                    "token_count": token_count,
+                    "tokenizer": {"vocab_size": 32, "sha256": "tok-sha"},
+                    "shards": [{"file": "tokens-0000.bin", "tokens": token_count, "sha256": "s-sha"}],
+                }))
+            cfg = PretrainingConfig.from_dict({
+                "name": "sync-off-grid-probes",
+                "model": {
+                    "vocab_size": 32, "n_blocks": 2, "embed_dim": 16, "attn_heads": 4,
+                    "ffn_dim": 32, "seq_len": 8, "qk_norm": True, "split_qkv_projections": True,
+                },
+                "optimizer": {"kind": "muon_adamw", "lr": 0.01, "adamw": {"fused": False, "weight_decay": 0.0}, "schedule": {"warmup_steps": 1}},
+                "training": {"batch_size": 2, "grad_accum_steps": 1, "max_steps": 5, "seed": 7},
+                "evaluation": {"interval_steps": 100, "steps": 2},
+                "runtime": {
+                    "dataset_dir": str(root / "datasets"), "output_dir": str(root / "runs"),
+                    "runs_csv": str(root / "runs.csv"), "num_workers": 0, "pin_memory": False, "compile_model": False,
+                },
+                "logging": {
+                    "sync_interval_steps": 4,
+                    "diagnostics_interval": 100,
+                    "eos_probe_interval": 100,
+                    "hessian_probe_interval": 3,
+                    "hessian_power_iters": 2,
+                    "hessian_probe_batch_size": 2,
+                    "activation_probe_interval": 250,
+                    "activation_probe_batch_size": 2,
+                },
+                "checkpoint": {"interval_steps": 0, "keep_last": 1},
+                "train_dataset": {"path": "train"},
+                "validation_dataset": {"path": "validation"},
+            })
+            with patch("components.generic_trainer._select_device", return_value=torch.device("cpu")):
+                with PretrainingTrainer(cfg) as trainer:
+                    trainer.train()
+                    self.assertEqual(trainer.global_step, 5)
+            from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+            ea = EventAccumulator(str(root / "runs/sync-off-grid-probes/tensorboard"), size_guidance={"scalars": 0}).Reload()
+            tags = set(ea.Tags().get("scalars", []))
+            self.assertIn("train/gradient_norm", tags)
+            self.assertIn("activation/residual_growth_ratio", tags)
+            self.assertIn("eos/hessian_lambda_max", tags)
+            grad_steps = [e.step for e in ea.Scalars("train/gradient_norm")]
+            self.assertEqual(grad_steps, [1, 2, 3, 4, 5])
 
 
 if __name__ == "__main__":

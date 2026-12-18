@@ -5,21 +5,34 @@ from __future__ import annotations
 import copy
 import json
 import math
+import random
 import struct
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 import torch
+from loguru import logger
 from pydantic import ValidationError
 
-from config import AdamWConfig, ModelConfig, OptimizerConfig, PretrainingConfig, ScheduleConfig
+from config import AdamWConfig, ModelConfig, MuonConfig, OptimizerConfig, PretrainingConfig, ScheduleConfig
 from src.model.model import (
-    CanonAttentionLayer, CanonFFNLayer, CanonLayer, CausalSelfAttention,
-    DecoderTransformer, RoPE, SwiGLUFFN, TransformerBlock,
+    CausalSelfAttention, DecoderTransformer, RoPE, SwiGLUFFN, TransformerBlock,
 )
 from components.data import TokenBlockDataset, TrainDataLoader, ValidationDataLoader
-from components.optimizer import Optimizer
+from components.diagnostics import (
+    compute_activation_and_sink_diagnostics,
+    compute_consecutive_cosines,
+    compute_directional_eos_metrics,
+    compute_hessian_sharpness,
+    compute_momentum_diagnostics,
+    compute_update_diagnostics,
+    norm_subgroup_name,
+    optimizer_name_by_parameter,
+)
+from components.distributed import DistributedContext
+from components.optimizer import BatchedMuon, Optimizer
 
 
 def model_config(**overrides):
@@ -31,12 +44,10 @@ def model_config(**overrides):
 
 class ModelConfigConstructorTests(unittest.TestCase):
     def test_model_and_layers_accept_config_and_preserve_shapes(self):
-        config = model_config(qk_norm=True, attn_bias=True, canon_layers=True, canon_kernel_size=5)
+        config = model_config(qk_norm=True, attn_bias=True)
         inputs = torch.randn(2, 8, 16)
-        for layer in (CanonLayer(config), CausalSelfAttention(config), SwiGLUFFN(config), TransformerBlock(config)):
+        for layer in (CausalSelfAttention(config), SwiGLUFFN(config), TransformerBlock(config)):
             self.assertEqual(layer(inputs).shape, inputs.shape)
-        self.assertEqual(CanonAttentionLayer(config)(torch.randn(2, 8, 48)).shape, (2, 8, 48))
-        self.assertEqual(CanonFFNLayer(config)(torch.randn(2, 8, 64)).shape, (2, 8, 64))
         rope = RoPE(config)
         self.assertEqual(rope(torch.randn(2, 4, 8, 4)).shape, (2, 4, 8, 4))
         with self.assertRaisesRegex(ValueError, "exceeds RoPE limit"):
@@ -44,7 +55,7 @@ class ModelConfigConstructorTests(unittest.TestCase):
         model = DecoderTransformer(config)
         self.assertEqual(model(torch.randint(0, 32, (2, 8))).shape, (2, 8, 32))
         self.assertEqual(model.layers[0].attn.c_attn.bias.shape, (48,))
-        self.assertEqual(model.layers[0].ca.weight.shape, (16, 1, 5))
+        self.assertIs(model.layers[0].attn.rope, model.rope)
 
     def test_state_dict_layouts_and_initialization_are_reproducible(self):
         for layout in (False, True):
@@ -77,7 +88,7 @@ class OptimizerTests(unittest.TestCase):
     def test_partition_covers_each_trainable_parameter_once(self):
         for kind in ("adamw", "muon_adamw"):
             with self.subTest(kind=kind):
-                model = DecoderTransformer(model_config(qk_norm=True, canon_layers=True))
+                model = DecoderTransformer(model_config(qk_norm=True))
                 model.layers[0].ffn.w1.bias.requires_grad_(False)
                 wrapper = Optimizer(self.config(kind), model, total_steps=8)
                 names = {id(p): name for name, p in model.named_parameters()}
@@ -86,7 +97,8 @@ class OptimizerTests(unittest.TestCase):
                 self.assertEqual(groups[1]["weight_decay"], 0.0)
                 self.assertEqual(groups[2]["weight_decay"], 0.0)
                 self.assertAlmostEqual(groups[2]["lr"] / groups[0]["lr"], 0.25)
-                self.assertTrue(any(p is model.layers[0].ca.weight for p in groups[0]["params"]))
+                if kind == "adamw":
+                    self.assertTrue(any(p is model.layers[0].ffn.w2.weight for p in groups[0]["params"]))
                 assigned = [id(p) for opt in wrapper.optimizers.values()
                             for group in opt.param_groups for p in group["params"]]
                 self.assertEqual(len(assigned), len(set(assigned)))
@@ -144,6 +156,27 @@ class OptimizerTests(unittest.TestCase):
                         wrapper.step_schedule()
                     self.assertAlmostEqual(groups[0]["lr"], config.schedule.min_lr)
 
+    def test_wsd_zero_decay_fraction_keeps_constant_lr_after_warmup(self):
+        for kind in ("adamw", "muon_adamw"):
+            with self.subTest(kind=kind):
+                config = self.config(kind, "wsd")
+                config.schedule.decay_fraction = 0.0
+                config.muon.lr_multiplier = 2.0
+                wrapper = Optimizer(config, DecoderTransformer(model_config()), total_steps=8)
+                expected = [0.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+                for ratio in expected:
+                    groups = wrapper.optimizers["adamw"].param_groups
+                    self.assertAlmostEqual(groups[0]["lr"], config.lr * ratio)
+                    self.assertAlmostEqual(groups[2]["lr"], config.lr * ratio * 0.25)
+                    if kind == "muon_adamw":
+                        self.assertAlmostEqual(
+                            wrapper.optimizers["muon"].param_groups[0]["lr"],
+                            config.lr * ratio * 2.0,
+                        )
+                    wrapper.step_optimizer()
+                    wrapper.step_schedule()
+                self.assertAlmostEqual(groups[0]["lr"], config.lr)
+
     def test_schedule_snapshot_and_restoration(self):
         config = self.config("muon_adamw")
         model = DecoderTransformer(model_config())
@@ -194,13 +227,129 @@ class OptimizerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "eligible hidden"):
             Optimizer(self.config("muon_adamw"), torch.nn.Embedding(32, 16), total_steps=8)
 
+    def test_decay_embeddings_opt_in_and_noop_weight_decay_warning(self):
+        messages = []
+        handler_id = logger.add(messages.append, level="WARNING", format="{message}")
+        try:
+            # 1. Default muon_adamw with non-zero adamw.weight_decay warns
+            model = DecoderTransformer(model_config(qk_norm=True))
+            wrapper = Optimizer(self.config("muon_adamw"), model, total_steps=8)
+            groups = wrapper.optimizers["adamw"].param_groups
+            self.assertEqual(len(groups), 3)
+            self.assertEqual(len(groups[0]["params"]), 0)
+            self.assertTrue(any(p is model.embeddings.weight for p in groups[1]["params"]))
+            self.assertEqual(groups[1]["weight_decay"], 0.0)
+            self.assertTrue(any("adamw/group_0 is empty" in m.record["message"] for m in messages))
+
+            # 2. decay_embeddings=True routes embeddings.weight into adamw/group_0 without warning
+            messages.clear()
+            cfg_decay_emb = self.config("muon_adamw")
+            cfg_decay_emb.adamw.decay_embeddings = True
+            wrapper_emb = Optimizer(cfg_decay_emb, model, total_steps=8)
+            groups_emb = wrapper_emb.optimizers["adamw"].param_groups
+            self.assertEqual(len(groups_emb), 3)
+            self.assertTrue(any(p is model.embeddings.weight for p in groups_emb[0]["params"]))
+            self.assertEqual(groups_emb[0]["weight_decay"], 0.1)
+            self.assertFalse(any(p is model.embeddings.weight for p in groups_emb[1]["params"]))
+            self.assertFalse(any(
+                p is model.embeddings.weight
+                for g in wrapper_emb.optimizers["muon"].param_groups
+                for p in g["params"]
+            ))
+            self.assertEqual(messages, [])
+
+            # 3. adamw.weight_decay == 0.0 -> no warning
+            messages.clear()
+            cfg_zero_wd = self.config("muon_adamw")
+            cfg_zero_wd.adamw.weight_decay = 0.0
+            Optimizer(cfg_zero_wd, model, total_steps=8)
+            self.assertEqual(messages, [])
+        finally:
+            logger.remove(handler_id)
+
+    def test_batched_muon_matches_pytorch_muon_cpu_and_state_dict_interop(self):
+        cfg = ModelConfig(
+            vocab_size=32, n_blocks=3, embed_dim=16, attn_heads=4,
+            num_kv_heads=2, split_qkv_projections=True, ffn_dim=32, seq_len=8,
+        )
+        for nesterov, adjust_lr_fn, weight_decay in (
+            (True, "match_rms_adamw", 0.05),
+            (False, "original", 0.0),
+        ):
+            with self.subTest(nesterov=nesterov, adjust_lr_fn=adjust_lr_fn, weight_decay=weight_decay):
+                torch.manual_seed(11)
+                ref_model = DecoderTransformer(cfg)
+                bat_model = copy.deepcopy(ref_model)
+                ref_params = [
+                    p for n, p in ref_model.named_parameters()
+                    if p.requires_grad and p.ndim == 2 and n != "embeddings.weight"
+                ]
+                bat_params = [
+                    p for n, p in bat_model.named_parameters()
+                    if p.requires_grad and p.ndim == 2 and n != "embeddings.weight"
+                ]
+                ref_opt = torch.optim.Muon(
+                    ref_params, lr=0.01, weight_decay=weight_decay,
+                    momentum=0.95, nesterov=nesterov, adjust_lr_fn=adjust_lr_fn,
+                )
+                bat_opt = BatchedMuon(
+                    bat_params, lr=0.01, weight_decay=weight_decay,
+                    momentum=0.95, nesterov=nesterov, adjust_lr_fn=adjust_lr_fn,
+                )
+                self.assertIsInstance(bat_opt, torch.optim.Muon)
+                # Ensure all 4 distinct 2D parameter shapes exist in the fixture.
+                self.assertEqual(len({tuple(p.shape) for p in bat_params}), 4)
+
+                for step in range(3):
+                    torch.manual_seed(100 + step)
+                    x = torch.randint(0, 32, (2, 8))
+                    for m in (ref_model, bat_model):
+                        m.zero_grad(set_to_none=True)
+                        m(x).square().mean().backward()
+                    ref_opt.step()
+                    bat_opt.step()
+
+                for (name, p_ref), (_, p_bat) in zip(
+                    ref_model.named_parameters(), bat_model.named_parameters(),
+                ):
+                    torch.testing.assert_close(p_bat, p_ref, rtol=1e-5, atol=1e-6)
+
+                # Bidirectional state_dict compatibility with torch.optim.Muon.
+                clone_model = copy.deepcopy(ref_model)
+                clone_params = [
+                    p for n, p in clone_model.named_parameters()
+                    if p.requires_grad and p.ndim == 2 and n != "embeddings.weight"
+                ]
+                clone_bat = BatchedMuon(
+                    clone_params, lr=0.01, weight_decay=weight_decay,
+                    momentum=0.95, nesterov=nesterov, adjust_lr_fn=adjust_lr_fn,
+                )
+                clone_bat.load_state_dict(copy.deepcopy(ref_opt.state_dict()))
+
+                torch.manual_seed(200)
+                x_next = torch.randint(0, 32, (2, 8))
+                for m, opt in ((ref_model, ref_opt), (clone_model, clone_bat)):
+                    m.zero_grad(set_to_none=True)
+                    m(x_next).square().mean().backward()
+                    opt.step()
+                for p_ref, p_clone in zip(ref_model.parameters(), clone_model.parameters()):
+                    torch.testing.assert_close(p_clone, p_ref, rtol=1e-5, atol=1e-6)
+
+                # And loading BatchedMuon's state_dict back into torch.optim.Muon.
+                ref_opt2 = torch.optim.Muon(
+                    ref_params, lr=0.01, weight_decay=weight_decay,
+                    momentum=0.95, nesterov=nesterov, adjust_lr_fn=adjust_lr_fn,
+                )
+                ref_opt2.load_state_dict(copy.deepcopy(clone_bat.state_dict()))
+                self.assertEqual(len(ref_opt2.state), len(ref_params))
+
 
 @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.is_bf16_supported(), "requires BF16 CUDA")
 class OptimizerCudaTests(unittest.TestCase):
     def test_fused_adamw_and_muon_update_fp32_parameters_under_autocast(self):
         for kind in ("adamw", "muon_adamw"):
             with self.subTest(kind=kind):
-                model = DecoderTransformer(model_config(canon_layers=True, split_qkv_projections=True)).cuda()
+                model = DecoderTransformer(model_config(split_qkv_projections=True)).cuda()
                 config = OptimizerConfig(
                     kind=kind, schedule=ScheduleConfig(warmup_steps=1),
                 )
@@ -218,6 +367,266 @@ class OptimizerCudaTests(unittest.TestCase):
                     self.assertEqual(parameter.dtype, torch.float32)
                     self.assertTrue(torch.isfinite(parameter).all())
                     self.assertTrue(torch.isfinite(parameter.grad).all())
+
+    def test_batched_muon_matches_pytorch_muon_on_cuda(self):
+        cfg = ModelConfig(
+            vocab_size=32, n_blocks=3, embed_dim=16, attn_heads=4,
+            num_kv_heads=2, split_qkv_projections=True, ffn_dim=32, seq_len=8,
+        )
+        torch.manual_seed(13)
+        ref_model = DecoderTransformer(cfg).cuda()
+        bat_model = copy.deepcopy(ref_model)
+        ref_params = [
+            p for n, p in ref_model.named_parameters()
+            if p.requires_grad and p.ndim == 2 and n != "embeddings.weight"
+        ]
+        bat_params = [
+            p for n, p in bat_model.named_parameters()
+            if p.requires_grad and p.ndim == 2 and n != "embeddings.weight"
+        ]
+        ref_opt = torch.optim.Muon(
+            ref_params, lr=0.01, weight_decay=0.05, momentum=0.95,
+            nesterov=True, adjust_lr_fn="match_rms_adamw",
+        )
+        bat_opt = BatchedMuon(
+            bat_params, lr=0.01, weight_decay=0.05, momentum=0.95,
+            nesterov=True, adjust_lr_fn="match_rms_adamw",
+        )
+        for step in range(2):
+            torch.manual_seed(300 + step)
+            inputs = torch.randint(0, 32, (2, 8), device="cuda")
+            for model, opt in ((ref_model, ref_opt), (bat_model, bat_opt)):
+                model.zero_grad(set_to_none=True)
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    logits = model(inputs)
+                    loss = torch.nn.functional.cross_entropy(logits.flatten(0, 1), inputs.flatten())
+                loss.backward()
+                opt.step()
+
+        for p_ref, p_bat in zip(ref_params, bat_params):
+            self.assertEqual(p_bat.dtype, torch.float32)
+            self.assertEqual(bat_opt.state[p_bat]["momentum_buffer"].dtype, torch.float32)
+            torch.testing.assert_close(p_bat, p_ref, rtol=5e-3, atol=3e-3)
+
+
+class DiagnosticsTests(unittest.TestCase):
+    def test_update_momentum_and_consecutive_cosines_match_manual_math(self):
+        torch.manual_seed(7)
+        model = DecoderTransformer(model_config(qk_norm=True, split_qkv_projections=True))
+        cfg = OptimizerConfig(
+            kind="muon_adamw",
+            lr=0.01,
+            adamw=AdamWConfig(fused=False, weight_decay=0.0),
+            schedule=ScheduleConfig(kind="wsd", warmup_steps=0, min_lr=0.0),
+        )
+        wrapper = Optimizer(cfg, model, total_steps=8)
+        opt_by_param = optimizer_name_by_parameter(wrapper.optimizers)
+
+        prev_grads = None
+        prev_updates = None
+        for step in range(2):
+            model.zero_grad(set_to_none=True)
+            inputs = torch.randint(0, 32, (2, 8))
+            logits = model(inputs)
+            loss = torch.nn.functional.cross_entropy(logits.flatten(0, 1), inputs.flatten())
+            loss.backward()
+
+            before = {n: p.detach().clone() for n, p in model.named_parameters() if p.requires_grad}
+            wrapper.step_optimizer()
+            named = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
+            deltas = {n: p.detach() - before[n] for n, p in named}
+
+            upd_metrics = compute_update_diagnostics(
+                named, before_params=before, deltas=deltas, optimizer_by_param=opt_by_param, unclip_scale=2.0,
+            )
+            mom_metrics = compute_momentum_diagnostics(model, wrapper.optimizers, opt_by_param)
+
+            # Manual global parameter & update norms
+            expected_wnorm = math.sqrt(sum(v.double().square().sum().item() for v in before.values()))
+            expected_dnorm = math.sqrt(sum(v.double().square().sum().item() for v in deltas.values()))
+            expected_descent = -2.0 * sum(
+                torch.dot(p.grad.detach().reshape(-1).double(), deltas[n].reshape(-1).double()).item()
+                for n, p in named
+            )
+            self.assertAlmostEqual(upd_metrics["optimizer/all/parameter_norm"], expected_wnorm, places=5)
+            self.assertAlmostEqual(upd_metrics["optimizer/all/update_norm"], expected_dnorm, places=5)
+            self.assertAlmostEqual(upd_metrics["optimizer/all/first_order_descent"], expected_descent, places=5)
+            self.assertIn("optimizer/muon/angular_step", upd_metrics)
+            self.assertIn("optimizer/adamw/update_to_parameter_norm", upd_metrics)
+            self.assertIn("parameter_groups/attention_qkv/update_norm", upd_metrics)
+            self.assertIn("parameter_groups/embeddings/update_norm", upd_metrics)
+
+            # Manual Muon momentum norm check
+            muon_opt = wrapper.optimizers["muon"]
+            expected_muon_mnorm = math.sqrt(sum(
+                muon_opt.state[p]["momentum_buffer"].double().square().sum().item()
+                for g in muon_opt.param_groups for p in g["params"]
+            ))
+            self.assertAlmostEqual(mom_metrics["momentum/muon/momentum_norm"], expected_muon_mnorm, places=5)
+            self.assertGreater(mom_metrics["momentum/adamw/precond_inv_rms"], 0.0)
+            self.assertGreater(mom_metrics["momentum/adamw/effective_lr_rms"], 0.0)
+            self.assertGreater(mom_metrics["momentum/adamw/snr_rms"], 0.0)
+            self.assertIn("momentum/muon_groups/attention_qkv/grad_momentum_cosine", mom_metrics)
+            self.assertIn("momentum/adamw_groups/embeddings/snr_rms", mom_metrics)
+
+            curr_grads = {n: p.grad.detach().clone() for n, p in named}
+            if step == 1:
+                assert prev_grads is not None and prev_updates is not None
+                consec = compute_consecutive_cosines(
+                    prev_grads, curr_grads, prev_updates, deltas, opt_by_param, named,
+                )
+                self.assertTrue(-1.0 <= consec["diagnostics/consecutive_grad_cosine"] <= 1.0)
+                self.assertTrue(-1.0 <= consec["momentum/muon/consecutive_update_cosine"] <= 1.0)
+                self.assertTrue(-1.0 <= consec["momentum/adamw/consecutive_grad_cosine"] <= 1.0)
+            prev_grads = curr_grads
+            prev_updates = {n: d.clone() for n, d in deltas.items()}
+            wrapper.step_schedule()
+
+    def test_directional_eos_metrics_match_exact_quadratic(self):
+        p = torch.nn.Parameter(torch.tensor([3.0, -2.0], dtype=torch.float64))
+        curv = torch.tensor([2.0, 0.5], dtype=torch.float64)
+        lr = 1.0  # At eigenvalue 2.0, lr * 2.0 == 2.0 along x_0!
+        g_before = curv * p.detach()
+        loss_before = float(0.5 * torch.sum(curv * p.detach().square()).item())
+        delta = -lr * g_before
+        p_after = p.detach() + delta
+        g_after = curv * p_after
+        loss_after = float(0.5 * torch.sum(curv * p_after.square()).item())
+
+        eos = compute_directional_eos_metrics(
+            loss_before=loss_before,
+            loss_after=loss_after,
+            g_before={"embeddings.weight": g_before},
+            g_after={"embeddings.weight": g_after},
+            deltas={"embeddings.weight": delta},
+            optimizer_by_param={id(p): "adamw"},
+            named_parameters=[("embeddings.weight", p)],
+        )
+        rayleigh = float(torch.sum(curv * g_before.square()) / torch.sum(g_before.square()))
+        self.assertAlmostEqual(eos["eos/directional_sharpness"], rayleigh, places=8)
+        self.assertAlmostEqual(eos["eos/preconditioned_directional_sharpness"], lr * rayleigh, places=8)
+        self.assertAlmostEqual(eos["eos/taylor_overshoot_ratio"], lr * rayleigh, places=8)
+        self.assertAlmostEqual(
+            eos["eos/optimizers/adamw/directional_sharpness"], eos["eos/directional_sharpness"], places=8,
+        )
+        self.assertAlmostEqual(
+            eos["eos/groups/embeddings/directional_sharpness"], eos["eos/directional_sharpness"], places=8,
+        )
+
+    def test_hessian_sharpness_finite_and_preserves_weights_and_rng(self):
+        torch.manual_seed(11)
+        model = DecoderTransformer(model_config(qk_norm=True, split_qkv_projections=True))
+        cfg = OptimizerConfig(
+            kind="muon_adamw",
+            lr=0.01,
+            adamw=AdamWConfig(fused=False, weight_decay=0.0),
+            schedule=ScheduleConfig(kind="wsd", warmup_steps=0, min_lr=0.0),
+        )
+        wrapper = Optimizer(cfg, model, total_steps=8)
+        opt_by_param = optimizer_name_by_parameter(wrapper.optimizers)
+        inputs = torch.randint(0, 32, (2, 8))
+        targets = torch.randint(0, 32, (2, 8))
+        model.zero_grad(set_to_none=True)
+        torch.nn.functional.cross_entropy(model(inputs).flatten(0, 1), targets.flatten()).backward()
+        wrapper.step_optimizer()
+        model.zero_grad(set_to_none=True)
+
+        orig_weights = {n: p.detach().clone() for n, p in model.named_parameters()}
+        py_rng = random.getstate()
+        torch_rng = torch.get_rng_state().clone()
+        dist_ctx = DistributedContext(
+            strategy="none", backend="gloo", rank=0, local_rank=0, world_size=1, device=torch.device("cpu"),
+        )
+        warm: dict[str, list[torch.Tensor]] = {}
+        metrics = compute_hessian_sharpness(
+            model,
+            wrapper.optimizers,
+            opt_by_param,
+            (inputs, targets),
+            distributed=dist_ctx,
+            power_iters=6,
+            seed=42,
+            warm_vecs=warm,
+        )
+        for key in (
+            "eos/hessian_lambda_max",
+            "eos/hessian_muon_lambda_max",
+            "eos/hessian_adamw_precond_lambda_max",
+            "eos/adamw_aeos_threshold",
+            "eos/adamw_precond_sharpness_ratio",
+        ):
+            self.assertIn(key, metrics)
+            self.assertTrue(math.isfinite(metrics[key]))
+            self.assertGreater(metrics[key], 0.0)
+        for name, param in model.named_parameters():
+            self.assertTrue(torch.equal(param, orig_weights[name]), f"weight modified for {name}")
+        self.assertEqual(random.getstate(), py_rng)
+        self.assertTrue(torch.equal(torch.get_rng_state(), torch_rng))
+
+    def test_spectral_mup_scaling(self):
+        from components.optimizer import _adjust_lr
+        self.assertAlmostEqual(_adjust_lr(0.1, "spectral_mup", (64, 16)), 0.2, places=7)
+        self.assertAlmostEqual(_adjust_lr(0.1, "spectral_mup", (16, 64)), 0.05, places=7)
+
+    def test_norm_subgroups_invariance_and_activation_sink_diagnostics(self):
+        self.assertEqual(norm_subgroup_name("layers.0.attn.q_norm.weight"), "qk_norm")
+        self.assertEqual(norm_subgroup_name("layers.0.attn.k_norm.weight"), "qk_norm")
+        self.assertEqual(norm_subgroup_name("layers.0.attn_norm.weight"), "block_norm")
+        self.assertEqual(norm_subgroup_name("layers.0.ffn_norm.weight"), "block_norm")
+        self.assertEqual(norm_subgroup_name("norm.weight"), "final_norm")
+        self.assertIsNone(norm_subgroup_name("embeddings.weight"))
+
+        torch.manual_seed(21)
+        cfg = ModelConfig(
+            vocab_size=32, n_blocks=3, embed_dim=16, attn_heads=4, ffn_dim=32, seq_len=8,
+            qk_norm=True, split_qkv_projections=True,
+        )
+        model = DecoderTransformer(cfg)
+        wrapper = Optimizer(
+            OptimizerConfig(kind="muon_adamw", lr=0.01, adamw=AdamWConfig(fused=False), schedule=ScheduleConfig(warmup_steps=0)),
+            model, total_steps=4,
+        )
+        opt_by_param = optimizer_name_by_parameter(wrapper.optimizers)
+        x = torch.randint(0, 32, (2, 8))
+        x[:, 0] = 1
+        x[0, 4] = 1
+        y = torch.randint(0, 32, (2, 8))
+        model.zero_grad(set_to_none=True)
+        before = {n: p.detach().clone() for n, p in model.named_parameters() if p.requires_grad}
+        torch.nn.functional.cross_entropy(model(x).flatten(0, 1), y.flatten()).backward()
+        wrapper.step_optimizer()
+        named = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
+        deltas = {n: p.detach() - before[n] for n, p in named}
+        upd = compute_update_diagnostics(
+            named, before_params=before, deltas=deltas, optimizer_by_param=opt_by_param,
+        )
+        self.assertIn("invariances/qk_norm/grad_x_weight_norm", upd)
+        self.assertIn("invariances/block_norm/grad_x_weight_norm", upd)
+        self.assertIn("invariances/final_norm/grad_x_weight_norm", upd)
+        self.assertIn("parameter_groups/qk_norm/update_norm", upd)
+
+        # Probe weight and RNG invariance across two steps
+        orig_weights = {n: p.detach().clone() for n, p in model.named_parameters()}
+        py_rng = random.getstate()
+        torch_rng = torch.get_rng_state().clone()
+        m1, h1 = compute_activation_and_sink_diagnostics(model, (x, y), bos_id=1)
+        self.assertEqual(len(h1), 4)
+        self.assertIn("activation/residual_growth_ratio", m1)
+        self.assertIn("activation/logits_centered_rms", m1)
+        self.assertIn("attention/max_logit_global", m1)
+        self.assertIn("attention/sink_pos0_mean", m1)
+        self.assertIn("attention/bos_midseq_mass", m1)
+        for n, p in model.named_parameters():
+            self.assertTrue(torch.equal(p, orig_weights[n]))
+        self.assertEqual(random.getstate(), py_rng)
+        self.assertTrue(torch.equal(torch.get_rng_state(), torch_rng))
+
+        m2, _ = compute_activation_and_sink_diagnostics(
+            model, (x, y), prev_hidden=h1, init_hidden=h1, bos_id=1,
+        )
+        self.assertAlmostEqual(m2["coord_check/step_delta_h_ratio_mean"], 0.0, places=6)
+        self.assertAlmostEqual(m2["coord_check/cum_delta_h_ratio_mean"], 0.0, places=6)
+        self.assertEqual(len(model._forward_hooks), 0)
 
 
 class DataLoaderTests(unittest.TestCase):

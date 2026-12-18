@@ -14,14 +14,19 @@ def main() -> None:
     print(f"CUDA available:  {torch.cuda.is_available()}")
 
     if not torch.cuda.is_available():
-        return
+        print("CUDA is unavailable; a CUDA GPU with BF16 support is required.")
+        raise SystemExit(1)
 
     device = torch.cuda.current_device()
     properties = torch.cuda.get_device_properties(device)
     print(f"GPU:             {properties.name}")
     print(f"Compute cap.:    {properties.major}.{properties.minor}")
     print(f"VRAM:            {properties.total_memory / 2**30:.1f} GiB")
-    print(f"BF16 supported:  {torch.cuda.is_bf16_supported()}")
+    bf16_supported = torch.cuda.is_bf16_supported()
+    print(f"BF16 supported:  {bf16_supported}")
+    if not bf16_supported:
+        print("BF16 is unsupported on this GPU; pretraining requires CUDA BF16.")
+        raise SystemExit(1)
 
     # A tiny CUDA operation catches broken driver/runtime combinations.
     x = torch.randn(256, 256, device=device, dtype=torch.float16)

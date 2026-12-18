@@ -1,0 +1,4 @@
+# Include explicitly for single-node multi-GPU DDP runs launched with torchrun.
+
+[distributed]
+strategy = "ddp"

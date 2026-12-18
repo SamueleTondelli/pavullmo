@@ -86,19 +86,38 @@ class OverrideTests(unittest.TestCase):
             with self.subTest(text=text), self.assertRaises(ValueError):
                 config.with_overrides(pretrain.parse_overrides([text]))
 
+    def test_multiline_cr_and_unquoted_hash_overrides_are_rejected(self):
+        for bad in (
+            "name=trial\nother=1",
+            "name=trial\rother=1",
+            "training.batch_size=16 # comment",
+            "name=foo#bar",
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                pretrain.parse_overrides([bad])
+        parsed = pretrain.parse_overrides(['name="foo#bar"', "train_dataset.path='a#b'"])
+        self.assertEqual(parsed["name"], "foo#bar")
+        self.assertEqual(parsed["train_dataset.path"], "a#b")
+
     def test_all_presets_compose_with_expected_parameters_without_data_selectors(self):
         directory = ROOT / "src/pavullmo/configs"
-        architecture = {"10m": (8, 256, 4, 704), "20m": (8, 384, 6, 1024),
-                        "35m": (11, 448, 7, 1216), "50m": (16, 512, 8, 1344), "100m": (18, 640, 10, 1728)}
+        architecture = {"10m": (8, 256, 4, 0, 704), "20m": (8, 384, 6, 0, 1024),
+                        "35m": (11, 448, 7, 0, 1216), "50m": (16, 512, 8, 0, 1344),
+                        "100m": (18, 640, 10, 0, 1728), "300m": (18, 768, 6, 3, 6144)}
         self.assertFalse(list(directory.glob("*.sh")))
         for size, expected in architecture.items():
             config = PretrainingConfig.load(directory / f"{size}_config.toml", overrides={"name": "test"})
-            self.assertEqual((config.model.n_blocks, config.model.embed_dim, config.model.attn_heads, config.model.ffn_dim), expected)
+            self.assertEqual(
+                (config.model.n_blocks, config.model.embed_dim, config.model.attn_heads,
+                 config.model.num_kv_heads, config.model.ffn_dim),
+                expected,
+            )
         for size, lr, adam_decay, muon_lr, muon_decay, beta2, decay in (
             ("10m", 0.0024, 0.05, 0.5, 0.05, 0.99, 0.4),
             ("20m", 0.0023, 0.1, 0.5, 0.1, 0.99, 0.4),
             ("35m", 0.00242, 0.05, 1.0, 0.0375, 0.99, 0.4),
             ("50m", 0.0021, 0.05, 1.0, 0.05, 0.9025, 0.2),
+            ("300m", 0.0015, 0.05, 1.0, 0.05, 0.95, 0.2),
         ):
             config = PretrainingConfig.load(directory / f"{size}_tuned_config.toml", overrides={"name": "test"})
             self.assertEqual(config.model.vocab_size, 16384)
@@ -119,6 +138,83 @@ class OverrideTests(unittest.TestCase):
             self.assertNotIn("DATASET_VARIANT", path.read_text())
             with self.assertRaises(ValueError):
                 PretrainingConfig.load(path)  # The run name must be supplied.
+
+    def test_reproduction_pretrain_and_midtrain_configs_match_single_gpu_parity(self):
+        pretrain_path = ROOT / "src/pavullmo/configs/runs/300m_pretrain.toml"
+        pretrain_raw = tomllib.loads(pretrain_path.read_text())
+        self.assertNotIn("runtime", pretrain_raw)
+        self.assertNotIn("distributed", pretrain_raw)
+        cfg = pretrain.prepare_config("runs/300m_pretrain", None, {})
+        self.assertEqual(cfg.name, "300m_pretrain")
+        self.assertEqual(
+            (
+                cfg.model.vocab_size,
+                cfg.model.n_blocks,
+                cfg.model.embed_dim,
+                cfg.model.attn_heads,
+                cfg.model.num_kv_heads,
+                cfg.model.ffn_dim,
+                cfg.model.seq_len,
+                cfg.model.qk_norm,
+                cfg.model.peri_ln,
+                cfg.model.peri_ln_init,
+                cfg.model.split_qkv_projections,
+                cfg.model.attn_bias,
+                cfg.model.ffn_bias,
+            ),
+            (16384, 18, 768, 6, 3, 6144, 1024, True, True, "gpt_scaled", True, False, False),
+        )
+        self.assertEqual(cfg.model.rope_scaling.kind, "none")
+        self.assertEqual(cfg.optimizer.kind, "muon_adamw")
+        self.assertEqual(cfg.optimizer.lr, 0.006)
+        self.assertEqual(cfg.optimizer.adamw.weight_decay, 0.0)
+        self.assertEqual(cfg.optimizer.muon.lr_multiplier, 2.0)
+        self.assertEqual(cfg.optimizer.muon.weight_decay, 0.05)
+        self.assertEqual(cfg.optimizer.schedule.kind, "wsd")
+        self.assertEqual(cfg.optimizer.schedule.warmup_steps, 219)
+        self.assertEqual(cfg.optimizer.schedule.decay_fraction, 0.0)
+        self.assertEqual(cfg.train_dataset.path, "fw2hq_full_v2_train")
+        self.assertEqual(cfg.validation_dataset.path, "fw2hq_full_v2_val")
+        self.assertEqual((cfg.training.batch_size, cfg.training.grad_accum_steps), (128, 8))
+        self.assertEqual(cfg.training.z_loss_coefficient, 0.0001)
+        self.assertEqual((cfg.evaluation.interval_steps, cfg.evaluation.steps), (500, 14))
+        self.assertEqual(cfg.distributed.strategy, "none")
+        self.assertEqual(cfg.runtime.dataset_dir, "artifacts/datasets")
+        self.assertEqual(cfg.runtime.output_dir, "artifacts/runs")
+        self.assertEqual(cfg.runtime.runs_csv, "artifacts/results/pretrain_runs.csv")
+        self.assertEqual(cfg.init.base_checkpoint, "")
+
+        midtrain_path = ROOT / "src/pavullmo/configs/runs/300m_midtrain.toml"
+        midtrain_raw = tomllib.loads(midtrain_path.read_text())
+        self.assertNotIn("runtime", midtrain_raw)
+        self.assertNotIn("distributed", midtrain_raw)
+        mt = pretrain.prepare_config("runs/300m_midtrain", None, {})
+        self.assertEqual(mt.name, "300m_midtrain")
+        self.assertEqual(mt.model.seq_len, 4096)
+        self.assertEqual(mt.model.rope_scaling.kind, "yarn")
+        self.assertEqual(mt.model.rope_scaling.original_seq_len, 1024)
+        self.assertEqual(mt.model.rope_scaling.beta_fast, 32.0)
+        self.assertEqual(mt.model.rope_scaling.beta_slow, 1.0)
+        self.assertEqual(mt.model.rope_scaling.attention_factor, "auto")
+        self.assertEqual(mt.optimizer.kind, "muon_adamw")
+        self.assertEqual(mt.optimizer.lr, 0.004)
+        self.assertEqual(mt.optimizer.muon.lr_multiplier, 2.0)
+        self.assertEqual(mt.optimizer.muon.weight_decay, 0.05)
+        self.assertEqual(mt.optimizer.schedule.kind, "wsd")
+        self.assertEqual(mt.optimizer.schedule.warmup_steps, 50)
+        self.assertEqual(mt.optimizer.schedule.decay_fraction, 1.0)
+        self.assertEqual(mt.init.base_checkpoint, "artifacts/runs/300m_pretrain/checkpoints")
+        self.assertEqual(mt.train_dataset.path, "midtrain_4k_tokv2_train")
+        self.assertEqual(mt.validation_dataset.path, "midtrain_4k_tokv2_val")
+        self.assertEqual((mt.training.batch_size, mt.training.grad_accum_steps), (32, 8))
+        self.assertTrue(mt.training.intra_doc_masking)
+        self.assertTrue(mt.training.ignore_pad_tokens)
+        self.assertEqual(mt.training.z_loss_coefficient, 0.0001)
+        self.assertEqual((mt.evaluation.interval_steps, mt.evaluation.steps), (250, 14))
+        self.assertFalse(mt.checkpoint.save_training_state)
+        self.assertEqual(mt.distributed.strategy, "none")
+        self.assertEqual(mt.runtime.dataset_dir, "artifacts/datasets")
+        self.assertEqual(mt.runtime.output_dir, "artifacts/runs")
 
 
 class LocalEntrypointTests(unittest.TestCase):
@@ -202,6 +298,42 @@ except ModuleNotFoundError as error:
 
 @unittest.skipIf(pretrain_modal is None, "requires the cloud extra")
 class ModalEntrypointTests(unittest.TestCase):
+    def test_live_outputs_are_published_without_checkpoints_and_worker_stops_on_failure(self):
+        from threading import Event
+
+        published = Event()
+        volume = MagicMock()
+        volume.commit.side_effect = lambda: published.set()
+        with patch.object(pretrain_modal, "OUTPUT_COMMIT_SECONDS", 0.01):
+            with self.assertRaisesRegex(RuntimeError, "training failed"):
+                with pretrain_modal._publish_outputs(volume):
+                    self.assertTrue(published.wait(2), "outputs were not published during training")
+                    raise RuntimeError("training failed")
+            count = volume.commit.call_count
+            # The context joins the worker, so no later publication can race
+            # the wrapper's final commit or continue after training has failed.
+            self.assertGreaterEqual(count, 1)
+            published.clear()
+            self.assertFalse(published.wait(0.05))
+            self.assertEqual(volume.commit.call_count, count)
+
+    def test_live_output_publication_retries_after_transient_errors(self):
+        from threading import Event
+
+        published = Event()
+        volume = MagicMock()
+        def commit():
+            if volume.commit.call_count == 1:
+                raise RuntimeError("temporary")
+            published.set()
+
+        volume.commit.side_effect = commit
+        with patch.object(pretrain_modal, "OUTPUT_COMMIT_SECONDS", 0.01), \
+                patch.object(pretrain_modal.logger, "exception") as warning:
+            with pretrain_modal._publish_outputs(volume):
+                self.assertTrue(published.wait(2), "publication did not recover")
+            warning.assert_called_once()
+
     def test_local_dispatch_serializes_full_resolved_config_and_infrastructure(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "run.toml"
@@ -210,7 +342,8 @@ class ModalEntrypointTests(unittest.TestCase):
             function.remote.return_value = {"name": "cloud", "global_step": 2, "total_steps": 2, "checkpoint": "/outputs/run.pt"}
             datasets, outputs = MagicMock(), MagicMock()
             with patch.object(pretrain_modal.train_remote, "with_options", return_value=function) as options, \
-                    patch.object(pretrain_modal.modal.Volume, "from_name", side_effect=[datasets, outputs]) as volume:
+                    patch.object(pretrain_modal.modal.Volume, "from_name", side_effect=[datasets, outputs]) as volume, \
+                    patch.object(pretrain_modal, "ensure_tensorboard") as dashboard:
                 pretrain_modal.main(config=str(path), override="training.batch_size=16;optimizer.kind=muon_adamw",
                                  extends="modal_config", gpu="A10G", dataset_volume="tokens",
                                  output_volume="results", tensorboard=False)
@@ -223,7 +356,8 @@ class ModalEntrypointTests(unittest.TestCase):
             self.assertEqual(received.runtime.runs_csv, "/outputs/pretrain_runs.csv")
             self.assertEqual(received.model_extra["profiling"], {"enabled": True})
             self.assertNotIn("extends", received.to_dict())
-            self.assertEqual(args[1:], ("", {}, "results", False))
+            self.assertEqual(args[1:], ("", {}, "results"))
+            dashboard.assert_not_called()
             self.assertEqual(options.call_args.kwargs["gpu"], "A10G")
             datasets.with_mount_options.assert_called_once_with(read_only=True)
             self.assertEqual(options.call_args.kwargs["volumes"]["/outputs"], outputs)
@@ -242,23 +376,37 @@ class ModalEntrypointTests(unittest.TestCase):
                 volume.reset_mock()
                 if fail:
                     with self.assertRaisesRegex(RuntimeError, "failed"):
-                        pretrain_modal.train_remote.local(config.to_toml(), "", {}, "results", False)
+                        pretrain_modal.train_remote.local(config.to_toml(), "", {}, "results")
                 else:
-                    pretrain_modal.train_remote.local(config.to_toml(), "", {}, "results", False)
+                    pretrain_modal.train_remote.local(config.to_toml(), "", {}, "results")
                 kwargs = execute.call_args.kwargs
                 self.assertEqual(execute.call_args.args[0].to_dict(), config.to_dict())
                 self.assertEqual(kwargs["overrides"], {})
-                self.assertEqual(set(kwargs), {"resume", "overrides", "checkpoint_saved", "training_context"})
-                self.assertIsNone(kwargs["training_context"])
-                self.assertEqual(kwargs["checkpoint_saved"], volume.commit)
+                self.assertEqual(set(kwargs), {"resume", "overrides", "checkpoint_saved"})
+                self.assertTrue(callable(kwargs["checkpoint_saved"]))
                 volume.commit.assert_called_once_with()
+                kwargs["checkpoint_saved"]()
+                self.assertEqual(volume.commit.call_count, 2)
 
     def test_resume_checkpoint_stays_remote_and_cli_overrides_are_forwarded(self):
         with patch.object(pretrain_modal.modal.Volume, "from_name"), patch.object(pretrain_modal, "run_training") as execute:
-            pretrain_modal.train_remote.local("", "runs/test/checkpoints/step_00000002.pt", {"name": "continued"}, "results", False)
+            pretrain_modal.train_remote.local("", "runs/test/checkpoints/step_00000002.pt", {"name": "continued"}, "results")
         self.assertIsNone(execute.call_args.args[0])
         self.assertEqual(execute.call_args.kwargs["resume"], Path("runs/test/checkpoints/step_00000002.pt"))
         self.assertEqual(execute.call_args.kwargs["overrides"]["name"], "continued")
+
+    def test_training_ensures_independent_dashboard_for_fresh_and_resumed_runs(self):
+        function = MagicMock()
+        function.remote.return_value = {"name": "cloud", "global_step": 2, "total_steps": 2,
+                                        "checkpoint": "/outputs/run.pt"}
+        for source in ({"config": "10m_tuned_config", "override": "name=cloud"},
+                       {"resume": "/outputs/run.pt"}):
+            with self.subTest(source=source), \
+                    patch.object(pretrain_modal.train_remote, "with_options", return_value=function), \
+                    patch.object(pretrain_modal.modal.Volume, "from_name"), \
+                    patch.object(pretrain_modal, "ensure_tensorboard", return_value="https://dashboard") as dashboard:
+                pretrain_modal.main(**source, output_volume="results")
+                dashboard.assert_called_once_with("results", public=False)
 
     def test_remote_module_can_import_from_modal_root_without_local_image_operations(self):
         from importlib.util import module_from_spec, spec_from_file_location

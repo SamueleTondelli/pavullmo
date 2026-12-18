@@ -1,0 +1,105 @@
+# Reproduces Curiosity run `midtrain_final` (`mt_nd_lr4e-3_df1.0`, 300M Peri-LN
+# 4K YaRN context extension + WSD cooldown from `261215_pretrain_nodecay`) as a
+# single-GPU run.
+#
+# Original Curiosity launch: 4x B300 DDP with batch_size=32, grad_accum_steps=2
+# (global batch size 256 sequences = 1,048,576 tokens/step, 1,922 total steps).
+# Single-GPU parity uses batch_size=32, grad_accum_steps=8.
+#
+# Run:
+#   uv run python src/pavullmo/pretrain.py --config runs/300m_midtrain
+
+name = "300m_midtrain"
+
+[model]
+vocab_size = 16384
+n_blocks = 18
+embed_dim = 768
+attn_heads = 6
+num_kv_heads = 3
+ffn_dim = 6144
+seq_len = 4096
+dropout = 0.0
+rope_base = 10000.0
+initialization = "gpt_scaled"
+initialization_std = 0.02
+qk_norm = true
+peri_ln = true
+peri_ln_init = "gpt_scaled"
+split_qkv_projections = true
+attn_bias = false
+ffn_bias = false
+
+[model.rope_scaling]
+kind = "yarn"
+original_seq_len = 1024
+beta_fast = 32.0
+beta_slow = 1.0
+attention_factor = "auto"
+
+[optimizer]
+kind = "muon_adamw"
+lr = 0.004
+norm_lr_multiplier = 1.0
+
+[optimizer.adamw]
+beta1 = 0.9
+beta2 = 0.95
+eps = 1e-08
+weight_decay = 0.0
+fused = true
+decay_embeddings = false
+
+[optimizer.muon]
+lr_multiplier = 2.0
+weight_decay = 0.05
+momentum = 0.95
+nesterov = true
+adjust_lr_fn = "match_rms_adamw"
+eps = 1e-07
+ns_iters = 5
+ns_coefficients = [3.4445, -4.775, 2.0315]
+
+[optimizer.schedule]
+kind = "wsd"
+min_lr = 0.0
+warmup_steps = 50
+decay_fraction = 1.0
+
+[logging]
+diagnostics_interval = 100
+throughput_interval_steps = 20
+sync_interval_steps = 4
+eos_probe_interval = 0
+hessian_probe_interval = 0
+activation_probe_interval = 0
+
+[checkpoint]
+interval_steps = 0
+keep_last = 1
+save_training_state = false
+
+[init]
+# Resolves to the latest pretraining checkpoint (step_00009737.pt after full run).
+base_checkpoint = "artifacts/runs/300m_pretrain/checkpoints"
+
+[train_dataset]
+path = "midtrain_4k_tokv2_train"
+
+[validation_dataset]
+path = "midtrain_4k_tokv2_val"
+
+[training]
+batch_size = 32
+grad_accum_steps = 8
+epochs = 1
+max_steps = 0
+max_grad_norm = 1.0
+z_loss_coefficient = 0.0001
+intra_doc_masking = true
+ignore_pad_tokens = true
+seed = 42
+
+[evaluation]
+interval_steps = 250
+steps = 14
