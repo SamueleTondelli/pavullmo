@@ -1,234 +1,130 @@
-`src/` contains model, training, and execution code, `src/dataset/` builds datasets, `artifacts/` stores local artifacts, and `notes/` holds project documentation.
-
-The new typed TOML configuration layer lives in `src/config/`; see
-[configuration usage and compatibility](notes/configuration.md). Shared training components live in `src/components/`; `pretrain.py` and
-`pretrain_modal.py` are the local and Modal entry points.
-
-`PretrainingTrainer` inherits common model/optimizer setup and the single-microbatch
-`forward_backward()` helper from `GenericTrainer`. It owns the pretraining loss,
-accumulation, optimizer/scheduler steps, evaluation and checkpoint state. Its root
-config is `PretrainingConfig`, extending the common `TrainerConfig` sections.
-Existing TOML presets and checkpoint configurations keep the same fields.
-
 # PavuLLMo
 
+PavuLLMo trains small Italian decoder-only Transformer language models from scratch.
+The 300M model uses a Peri-LN architecture with GQA (6 query / 3 KV heads), QK-Norm, SwiGLU, RoPE/YaRN, and Muon+AdamW, trained in three stages:
+
+1. **Pretraining** (`300m_pretrain`) — 10.21B tokens at 1024 context (WSD without cooldown)
+2. **Midtraining** (`300m_midtrain`) — 2.01B tokens at 4096 context (YaRN context extension + WSD cooldown)
+3. **Supervised Fine-Tuning** (`300m_sft`) — 4096 context chat SFT
+
 ## Setup
-Install the locked dependencies with `uv sync` (`uv sync --extra cloud` for Modal).
-On Linux x86_64, `causal-conv1d` uses the upstream prebuilt wheel for Python 3.12,
-PyTorch 2.9, CUDA 12, and the C++11 ABI. This avoids an isolated source build
-selecting a different PyTorch version and requires no local CUDA toolkit or GCC
-configuration. If the pinned Python/PyTorch/CUDA stack changes, update the wheel
-URL in `pyproject.toml` to match and regenerate `uv.lock`.
 
-`CanonLayer` uses `causal_conv1d_fn` on CUDA for kernel sizes 2–4 and
-FP32/FP16/BF16 inputs, with BF16 autocast and FP32 training parameters. Its residual
-connection, weight shape, and initialization remain compatible with existing
-checkpoints. CPU inputs and unsupported kernel sizes/dtypes use PyTorch Conv1d.
-Compiled runs use sequence-contiguous kernel inputs to support PyTorch 2.9's
-custom-op tracing requirements.
-
-After setting up the uv project/venv and the modal cli, create the local tokenized dataset with
+Clone with the dataset-filtering submodule and install dependencies with `uv` (Python 3.12, CUDA BF16 GPU required for training):
 
 ```bash
-  python src/dataset/build_dataset.py
+git clone --recurse-submodules https://github.com/SamueleTondelli/pavullmo.git
+cd pavullmo
+uv sync
+uv run pavullmo-check
 ```
 
-3 diffferent dataset sizes will be created: 10M, 100M and 1B tokens.
-
-Then create the modal volume with
+If already cloned without submodules:
 
 ```bash
-  python src/dataset/create_modal_volume.py
+git submodule update --init --recursive
 ```
 
-## Training
-
-Save a run configuration such as `experiment.toml` in the project root:
-
-```toml
-extends = ["src/pavullmo/configs/10m_config.toml"]
-name = "my_run"
-
-[train_dataset]
-path = "train_10m"
-
-[validation_dataset]
-path = "validation"
-
-[optimizer]
-kind = "muon_adamw"  # Or "adamw".
-```
-
-Choose artifacts with a tokenizer matching the model vocabulary. Presets under
-`src/pavullmo/configs/` are partial TOML files; tuned presets extend their model
-size preset. They preserve the former shell settings and contain no dataset
-selectors or default run name. Optimizer selection defaults to AdamW unless set
-in the run configuration or overridden.
-
-Run locally or on Modal with the same configuration and override syntax:
+Install the `external/dataset` submodule's environment (used to filter FineWeb2-HQ locally):
 
 ```bash
-uv run python src/pavullmo/pretrain.py --config experiment.toml \
-  --override 'training.batch_size=8;optimizer.lr=0.002'
-
-uv run --extra cloud modal run src/pavullmo/pretrain_modal.py --config experiment.toml \
-  --extends modal_config --override 'training.batch_size=8;optimizer.lr=0.002'
+(cd external/dataset && uv sync --locked --group embeddings --group gpt)
 ```
 
-Quote the whole `--override` argument to keep semicolons out of shell parsing.
-Values use TOML types; simple strings and paths may be bare. Local `--override`
-can also be repeated. Config classes receive only the parsed dictionary.
+## Reproduce the 300M Training Run
 
-Both launchers accept `--extends 'first;second.toml'`, appending presets after the
-config's existing includes. The main config's own settings win over includes;
-CLI overrides win last. Paths or bundled preset names work with an optional
-`.toml` suffix, so `--config 10m_tuned_config.toml --extends modal_config` selects
-the tuned model and standard Modal paths. The run name remains required.
-
-Modal accepts `--gpu`, `--cpu`, `--memory-mb`, `--timeout-seconds`,
-`--dataset-volume`, `--output-volume`, and `--no-tensorboard`. Use Modal's
-`--detach` before the script path to keep the run alive after the terminal exits.
-Modal mounts datasets at `/datasets` and outputs at `/outputs`. Paths come only
-from the run config: `--extends modal_config` loads `modal_config.toml`, which
-sets the dataset root, output root and CSV for those mounts. Explicit values in
-the main config or `--override` still take precedence. Put matching
-artifacts on the dataset Volume and choose output/CSV paths under `/outputs`
-for persistence. TensorBoard watches the configured output root through a public
-tunnel for the duration of the run.
-
-A small local sweep can stay a throwaway shell loop:
+The three single-GPU configs under `src/pavullmo/configs/runs/` use default local paths (`artifacts/datasets`, `artifacts/runs`, `artifacts/results/`) and scale `training.grad_accum_steps` to match the global batch sizes of the original multi-GPU runs:
 
 ```bash
-for lr in 0.001 0.002 0.003; do
-  uv run python src/pavullmo/pretrain.py --config experiment.toml \
-    --override "name=lr_${lr};optimizer.lr=$lr"
-done
+# 1. Pretraining (seq_len=1024, global BS 1024, 9,737 steps)
+uv run python src/pavullmo/pretrain.py --config runs/300m_pretrain
+
+# 2. Midtraining (seq_len=4096 YaRN, global BS 256, 1,922 steps; initializes from 300m_pretrain)
+uv run python src/pavullmo/pretrain.py --config runs/300m_midtrain
+
+# 3. Supervised Fine-Tuning (seq_len=4096 YaRN, global BS 256, 2,024 steps; initializes from 300m_midtrain)
+uv run python src/pavullmo/sft_trainer.py --config runs/300m_sft
 ```
 
-## Checkpointing and resuming
+To run with multi-GPU DDP instead, append `--extends ddp_config`, divide `training.grad_accum_steps` by the number of GPUs via `--override`, and launch with `torchrun`.
 
-Full checkpoints are saved periodically, at completion, and on graceful stop,
-after a completed optimizer and scheduler update. Local outputs live under
-`artifacts/runs/<name>/`, including resolved `config.toml`, TensorBoard events and
-`checkpoints/step_XXXXXXXX.pt`. Successful runs are registered in
-`artifacts/results/pretrain_runs.csv`, including the complete configuration as
-single-line TOML (`config = { ... }`). Every config provides `to_string()` and
-`from_string()` for this form; `from_string()` also reads older multiline TOML
-CSV values. Config files and checkpoint snapshots retain their regular TOML format.
+## Reproduce the Pretraining and Midtraining Datasets
 
-Resume from the embedded configuration without the source preset files:
+All steps below run locally and write raw Parquet corpora to `artifacts/raw/` and tokenized `uint16` datasets to `artifacts/datasets/`. Tokenization and packing require the SentencePiece tokenizer at `artifacts/tokenizers/fw2hq_16k_v2/tokenizer.model`.
+
+### 1. Filter FineWeb2-HQ locally (`external/dataset` submodule)
 
 ```bash
-uv run python src/pavullmo/pretrain.py \
-  --resume artifacts/runs/my_run/checkpoints/step_00001000.pt
+# Pretraining corpus + midtraining web replay (500–50,000 chars)
+(cd external/dataset && uv run --group embeddings --group gpt python -u -m pipelines.filter_fineweb2_hq_hf \
+  --local-only --num-chunks 1 --chunk 1 \
+  --work-dir ../../artifacts/raw/fw2-hq-filtered)
 
-uv run --extra cloud modal run src/pavullmo/pretrain_modal.py \
-  --resume /outputs/runs/my_run/checkpoints/step_00001000.pt
+# Midtraining long-web slice: 16k–50k chars (with MT-farm/wiki/docplayer hygiene)
+(cd external/dataset && uv run --group embeddings --group gpt python -u -m pipelines.filter_fineweb2_hq_hf \
+  --local-only --num-chunks 1 --chunk 1 \
+  --min-chars 16000 --max-chars 50000 \
+  --mt-hygiene --drop-wiki --drop-docplayer \
+  --work-dir ../../artifacts/raw/fw2-hq-filtered-midtrain-16k-50k)
+
+# Midtraining long-web slice: 50k–100k chars (with MT-farm/wiki/docplayer hygiene)
+(cd external/dataset && uv run --group embeddings --group gpt python -u -m pipelines.filter_fineweb2_hq_hf \
+  --local-only --num-chunks 1 --chunk 1 \
+  --min-chars 50000 --max-chars 100000 \
+  --mt-hygiene --drop-wiki --drop-docplayer \
+  --work-dir ../../artifacts/raw/fw2-hq-filtered-midtrain-50k-100k)
 ```
 
-Modal reads the resume path as supplied in the remote container; no mount prefix
-is added. Absolute paths are recommended; relative paths use its working directory.
-Resume restores optimizer/scheduler state, RNG streams and the consumed data
-cursor. Runtime paths, logging, retention and the run name may be overridden;
-model/training/optimizer/evaluation settings must match the original trajectory.
-`--extends` applies only with `--config`; use `--override` for resume edits.
-Ctrl+C/SIGTERM request a complete-update stop and save. Use one writer per CSV
-and output Volume; parallel sweeps need separate output locations and a later
-coordinator merge. See [configuration details](notes/configuration.md).
-
-## Generation
-
-Pass the saved run directory and its matching SentencePiece tokenizer:
+### 2. Build the FinePDFs-Edu and Wikipedia midtraining subsets locally
 
 ```bash
-uv run python src/pavullmo/generate.py artifacts/runs/my_run \
-  artifacts/tokenizers/my_tokenizer/tokenizer.model
+# Italian FinePDFs-Edu (docling, edu >= 1.5, 1k–16k tokens, prose + repetition filters)
+uv run python src/dataset/mid-training/build_finepdfs_subset.py \
+  --revision 9cfabe2127faca99b3d5c4dc6d1fcb397399ebde \
+  --tokenizer artifacts/tokenizers/fw2hq_16k_v2/tokenizer.model \
+  --output-dir artifacts/raw/finepdfs-edu-ita-midtrain
+
+# Italian Wikipedia 20231101 (512–32k SP tokens, tail-cleaned, disambiguation removed)
+uv run python src/dataset/mid-training/build_wikipedia_subset.py \
+  --revision b04c8d1ceb2f5cd4588862100d08de323dccfbaa \
+  --tokenizer artifacts/tokenizers/fw2hq_16k_v2/tokenizer.model \
+  --output-dir artifacts/raw/wikipedia-ita-midtrain
 ```
 
-Generation selects the most recently saved managed checkpoint under
-`checkpoints/` and loads its embedded `[model]` config, without constructing a
-PretrainingTrainer or requiring the training datasets. Full and weights-only checkpoints
-both work. Use `--checkpoint checkpoints/step_00001000.pt` to select a specific
-save; absolute checkpoint paths also work. Generation supports CUDA and CPU.
-
-For an older checkpoint, first write a model-only `config.toml` beside it:
+### 3. Tokenize the pretraining dataset
 
 ```bash
-uv run python src/pavullmo/migrate_checkpoint_config.py artifacts/models/old_run.pt
-uv run python src/pavullmo/generate.py artifacts/models \
-  artifacts/tokenizers/my_tokenizer/tokenizer.model --checkpoint old_run.pt
+uv run python src/dataset/tokenize_parquet.py \
+  --input-dir artifacts/raw/fw2-hq-filtered/chunk-01/data \
+  --tokenizer artifacts/tokenizers/fw2hq_16k_v2/tokenizer.model \
+  --output-dir artifacts/datasets \
+  --train-name fw2hq_full_v2_train \
+  --val-name fw2hq_full_v2_val \
+  --train-tokens 0 \
+  --val-tokens 20000000 \
+  --val-holdout-permille 20 \
+  --shard-tokens 50000000 \
+  --workers 16
 ```
 
-The helper converts embedded legacy hyperparameters, recovers missing parameter
-layout flags from the weights, and validates model keys/shapes before writing.
-It leaves the checkpoint unchanged. Existing configs require `--force` to replace.
-These partial configs support generation, not training resume. A directory with
-one legacy `.pt` needs no `--checkpoint`; multiple legacy files require selection.
-Each selected legacy checkpoint must match the directory's `[model]` config.
-
-## Artifact interface
-
-Dataset builders write token shards and `metadata.json` to `artifacts/datasets/`;
-training reads explicitly selected artifact paths under `runtime.dataset_dir`,
-without importing builders.
-Keep tokenizer models and their metadata together in `artifacts/tokenizers/` and pass
-`--tokenizer` explicitly when selecting a different tokenizer. Tokenizer-building
-scripts live in `src/dataset/tokenizer/`.
-
-Local defaults include `artifacts/runs/` for training outputs, `artifacts/results/` for run registries,
-and `artifacts/cache/huggingface/` for downloads. Dataset-building scripts retain
-their existing CLI/environment controls. The new training launchers use TOML
-and CLI overrides. Modal uses `/datasets` and `/outputs`.
-
-`artifacts/` is ignored by Git. Preserve it when changing branches: it holds local
-artifacts, not disposable copies. The dataset/tokenizer builders and their artifact format are unchanged. `notes/` retains historical
-paths and published experiment results.
-
-## Main branch scope
-
-This branch keeps its existing clean_mc4_it dataset/tokenizer pipeline under
-`src/dataset/`. The shared config/trainer refactor does not bring over the scaling
-branch's production data pipeline, analysis programs or evaluation tools.
-The example uses the 16,000-token base preset to match the usual tokenizer;
-tuned presets use 16,384 tokens and require matching dataset/tokenizer artifacts.
-
-## Experiment Tracker Webpage
-
-`docs/` contains a self-contained static experiment tracker (`docs/index.html`) backed by `docs/data/tracker.json` and its offline-compatible JS bundle `docs/data/tracker.js`. It presents three searchable, cross-linked tables:
-
-1. **Model & Optimizer Versions**: commit codes, parameter counts, architecture dimensions, tokenizer size/type, positional encoding, attention variant, and optimizer/schedule/batch hyperparameters.
-2. **Latest Training Runs**: date, test loss, validation loss, 30-task Italian synthetic benchmark scores (macro bidirectional accuracy across 6 categories), dataset name, and linked model & optimizer version.
-3. **Ablations & Studies**: documented architecture, optimizer, tokenizer, dataset-cleaning, and evaluation experiments with hypotheses, results, and conclusions.
-
-### Viewing locally
-
-Open `docs/index.html` directly in a browser (`file://` works out of the box via `docs/data/tracker.js`) or serve it over HTTP:
+### 4. Mix and Best-Fit pack the 4K midtraining dataset
 
 ```bash
-python3 -m http.server -d docs 8000
+uv run python src/dataset/mid-training/pack_midtrain.py \
+  --source finepdfs=artifacts/raw/finepdfs-edu-ita-midtrain \
+  --source web_16k_50k=artifacts/raw/fw2-hq-filtered-midtrain-16k-50k/chunk-01/data:550000000 \
+  --source web_50k_100k=artifacts/raw/fw2-hq-filtered-midtrain-50k-100k/chunk-01/data:350000000 \
+  --source web_replay=artifacts/raw/fw2-hq-filtered/chunk-01/data:350000000 \
+  --source wiki=artifacts/raw/wikipedia-ita-midtrain:550000000 \
+  --source-max-chars web_replay=15999 \
+  --tokenizer artifacts/tokenizers/fw2hq_16k_v2/tokenizer.model \
+  --output-dir artifacts/datasets \
+  --train-name midtrain_4k_tokv2_train \
+  --val-name midtrain_4k_tokv2_val \
+  --seq-len 4096 \
+  --val-holdout-permille 10 \
+  --val-tokens 20971520 \
+  --shard-tokens 50000000 \
+  --min-remainder-tokens 256 \
+  --workers 8 \
+  --seed 42
 ```
-
-### Updating the tracker
-
-Use `tools/update_tracker.py` (Python standard library only) to validate, rebuild `docs/data/tracker.js`, or append new entries from training CSVs and evaluation JSONs (see [docs/AGENT_UPDATE_GUIDE.md](docs/AGENT_UPDATE_GUIDE.md) for the full agent playbook):
-
-```bash
-# Append a run from pretrain_runs.csv and/or evaluation JSON
-python3 tools/update_tracker.py add-run \
-  --id my_run --name my_run --date 2026-11-22 \
-  --version-id v6-iclmax-35m --tokens "1.00B tok" \
-  --from-csv artifacts/results/pretrain_runs.csv --experiment my_run \
-  --eval-json artifacts/results/my_run_eval.json --eval-key final_ema
-
-# Rebuild docs/data/tracker.js after editing docs/data/tracker.json manually
-python3 tools/update_tracker.py build --touch-date
-
-# Validate JSON schema, foreign keys, and JS sync
-python3 tools/update_tracker.py validate
-```
-
-### Deploying on GitHub Pages (`main`)
-
-Once merged into `main`, enable GitHub Pages in **Settings -> Pages** using either:
-- **Source: GitHub Actions** (uses `.github/workflows/pages.yml`, which validates `docs/data/tracker.json` and deploys `docs/` on every push to `main`), or
-- **Source: Deploy from a branch** -> branch `main`, folder `/docs`.
