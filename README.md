@@ -149,3 +149,66 @@ uv run python src/dataset/mid-training/pack_midtrain.py \
   --workers 8 \
   --seed 42
 ```
+
+## Reproduce the SFT Dataset
+
+Requires the `fw2hq_16k_v2` tokenizer from Step 2 above.
+
+### 1. Download the three upstream SFT corpora
+
+```bash
+# Due Chiacchiere (Italian multi-turn conversations)
+uv run python src/dataset/sft-dataset/download_sft_dataset.py \
+  --repo-id DeepMount00/due-chiacchiere \
+  --output-dir artifacts/raw/sft/due-chiacchiere
+
+# Dromedario-3 (Italian and Italian-translated SFT)
+uv run python src/dataset/sft-dataset/download_sft_dataset.py \
+  --repo-id sapienzanlp/dromedario-3-sft-dataset \
+  --output-dir artifacts/raw/sft/dromedario-3-it
+
+# NVIDIA Nemotron-Post-Training-Dataset-v2 (Italian split only)
+uv run python src/dataset/sft-dataset/download_sft_dataset.py \
+  --repo-id nvidia/Nemotron-Post-Training-Dataset-v2 \
+  --include "data/multilingual_it-*.parquet" \
+  --output-dir artifacts/raw/sft/nemotron-v2-it
+```
+
+### 2. Filter, deduplicate, and split each source
+
+```bash
+uv run python src/dataset/sft-dataset/prepare_due_chiacchiere_sft.py \
+  --input artifacts/raw/sft/due-chiacchiere \
+  --output-dir artifacts/raw/sft/due-chiacchiere-filtered
+
+uv run python src/dataset/sft-dataset/filter_dromedario_sft.py \
+  --input artifacts/raw/sft/dromedario-3-it \
+  --output-dir artifacts/raw/sft/dromedario-3-it-filtered
+
+uv run python src/dataset/sft-dataset/filter_nemotron_sft.py \
+  --input artifacts/raw/sft/nemotron-v2-it \
+  --output-dir artifacts/raw/sft/nemotron-v2-it-filtered
+```
+
+### 3. Mix and remove repetition loops
+
+```bash
+uv run python src/dataset/sft-dataset/mix_sft_datasets.py \
+  --source due_chiacchiere=artifacts/raw/sft/due-chiacchiere-filtered \
+  --source dromedario=artifacts/raw/sft/dromedario-3-it-filtered \
+  --source nemotron=artifacts/raw/sft/nemotron-v2-it-filtered \
+  --output-dir artifacts/raw/sft/sft-mix \
+  --seed 42
+```
+
+### 4. Tokenize for 4K SFT (`artifacts/datasets/sft_mix_4096_tokv2`)
+
+```bash
+uv run python src/dataset/sft-dataset/tokenize_sft.py \
+  --dataset-dir artifacts/raw/sft/sft-mix \
+  --output-dir artifacts/datasets/sft_mix_4096_tokv2 \
+  --tokenizer artifacts/tokenizers/fw2hq_16k_v2/tokenizer.model \
+  --context-length 4096 \
+  --fit-turns \
+  --skip-overlong
+```
