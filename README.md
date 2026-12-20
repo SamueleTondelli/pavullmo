@@ -27,7 +27,8 @@ git submodule update --init --recursive
 Install the `external/dataset` submodule's environment (used to filter FineWeb2-HQ locally):
 
 ```bash
-(cd external/dataset && uv sync --locked --group embeddings --group gpt)
+cd external/dataset
+uv sync --locked --group embeddings --group gpt
 ```
 
 ## Reproduce the 300M Training Run
@@ -49,32 +50,52 @@ To run with multi-GPU DDP instead, append `--extends ddp_config`, divide `traini
 
 ## Reproduce the Pretraining and Midtraining Datasets
 
-All steps below run locally and write raw Parquet corpora to `artifacts/raw/` and tokenized `uint16` datasets to `artifacts/datasets/`. Tokenization and packing require the SentencePiece tokenizer at `artifacts/tokenizers/fw2hq_16k_v2/tokenizer.model`.
+All steps below run locally and write raw Parquet corpora to `artifacts/raw/`, the SentencePiece tokenizer to `artifacts/tokenizers/fw2hq_16k_v2/`, and tokenized `uint16` datasets to `artifacts/datasets/`.
 
 ### 1. Filter FineWeb2-HQ locally (`external/dataset` submodule)
 
 ```bash
+cd external/dataset
+
 # Pretraining corpus + midtraining web replay (500–50,000 chars)
-(cd external/dataset && uv run --group embeddings --group gpt python -u -m pipelines.filter_fineweb2_hq_hf \
+uv run --group embeddings --group gpt python -u -m pipelines.filter_fineweb2_hq_hf \
   --local-only --num-chunks 1 --chunk 1 \
-  --work-dir ../../artifacts/raw/fw2-hq-filtered)
+  --work-dir ../../artifacts/raw/fw2-hq-filtered
 
 # Midtraining long-web slice: 16k–50k chars (with MT-farm/wiki/docplayer hygiene)
-(cd external/dataset && uv run --group embeddings --group gpt python -u -m pipelines.filter_fineweb2_hq_hf \
+uv run --group embeddings --group gpt python -u -m pipelines.filter_fineweb2_hq_hf \
   --local-only --num-chunks 1 --chunk 1 \
   --min-chars 16000 --max-chars 50000 \
   --mt-hygiene --drop-wiki --drop-docplayer \
-  --work-dir ../../artifacts/raw/fw2-hq-filtered-midtrain-16k-50k)
+  --work-dir ../../artifacts/raw/fw2-hq-filtered-midtrain-16k-50k
 
 # Midtraining long-web slice: 50k–100k chars (with MT-farm/wiki/docplayer hygiene)
-(cd external/dataset && uv run --group embeddings --group gpt python -u -m pipelines.filter_fineweb2_hq_hf \
+uv run --group embeddings --group gpt python -u -m pipelines.filter_fineweb2_hq_hf \
   --local-only --num-chunks 1 --chunk 1 \
   --min-chars 50000 --max-chars 100000 \
   --mt-hygiene --drop-wiki --drop-docplayer \
-  --work-dir ../../artifacts/raw/fw2-hq-filtered-midtrain-50k-100k)
+  --work-dir ../../artifacts/raw/fw2-hq-filtered-midtrain-50k-100k
+
+cd ../..
 ```
 
-### 2. Build the FinePDFs-Edu and Wikipedia midtraining subsets locally
+### 2. Train the SentencePiece tokenizer (`fw2hq_16k_v2`)
+
+```bash
+uv run python src/dataset/tokenizer/train_tokenizer.py \
+  --parquet-dir artifacts/raw/fw2-hq-filtered/chunk-01/data \
+  --model-prefix artifacts/tokenizers/fw2hq_16k_v2 \
+  --vocab-size 16384 \
+  --byte-budget 1073741824 \
+  --val-holdout-permille 20 \
+  --max-sentence-length 65536 \
+  --character-coverage 0.9995 \
+  --split-digits \
+  --preserve-whitespace \
+  --num-threads 16
+```
+
+### 3. Build the FinePDFs-Edu and Wikipedia midtraining subsets locally
 
 ```bash
 # Italian FinePDFs-Edu (docling, edu >= 1.5, 1k–16k tokens, prose + repetition filters)
@@ -90,7 +111,7 @@ uv run python src/dataset/mid-training/build_wikipedia_subset.py \
   --output-dir artifacts/raw/wikipedia-ita-midtrain
 ```
 
-### 3. Tokenize the pretraining dataset
+### 4. Tokenize the pretraining dataset
 
 ```bash
 uv run python src/dataset/tokenize_parquet.py \
@@ -106,7 +127,7 @@ uv run python src/dataset/tokenize_parquet.py \
   --workers 16
 ```
 
-### 4. Mix and Best-Fit pack the 4K midtraining dataset
+### 5. Mix and Best-Fit pack the 4K midtraining dataset
 
 ```bash
 uv run python src/dataset/mid-training/pack_midtrain.py \

@@ -17,6 +17,7 @@ from components.data import TokenBlockDataset, TrainDataLoader, ValidationDataLo
 from components.pretraining_trainer import PretrainingTrainer
 from config import PretrainingConfig
 from src.dataset import build_dataset, tokenize_parquet
+from src.dataset.tokenizer import train_tokenizer
 
 
 def _write_synthetic_parquet_corpus(directory: Path, *, num_shards: int = 2, docs_per_shard: int = 90) -> list[str]:
@@ -63,26 +64,26 @@ class TokenizeParquetTests(unittest.TestCase):
         self.docs = _write_synthetic_parquet_corpus(self.parquet_dir)
         self.addCleanup(self.tmpdir.cleanup)
 
-    def _train_test_tokenizer(self, model_prefix: Path) -> Path:
-        model_prefix.mkdir(parents=True, exist_ok=True)
-        corpus = model_prefix / "corpus.txt"
-        corpus.write_text("\n".join(self.docs), encoding="utf-8")
-        spm.SentencePieceTrainer.train(
-            input=str(corpus),
-            model_prefix=str(model_prefix / "tokenizer"),
-            model_type="bpe",
-            vocab_size=400,
-            character_coverage=1.0,
-            byte_fallback=True,
-            unk_id=0,
-            bos_id=1,
-            eos_id=2,
-            pad_id=3,
-            user_defined_symbols="<system>,<user>,<assistant>",
+    def _train_test_tokenizer(self, model_prefix: Path, *, byte_budget: int = 18_000) -> Path:
+        train_tokenizer.main(
+            [
+                "--parquet-dir",
+                str(self.parquet_dir),
+                "--vocab-size",
+                "400",
+                "--byte-budget",
+                str(byte_budget),
+                "--model-prefix",
+                str(model_prefix),
+                "--val-holdout-permille",
+                "200",
+                "--max-sentence-length",
+                "128",
+                "--num-threads",
+                "2",
+            ]
         )
-        model_path = model_prefix / "tokenizer.model"
-        build_dataset.validate_tokenizer(spm.SentencePieceProcessor(model_file=str(model_path)))
-        return model_path
+        return model_prefix / "tokenizer.model"
 
     def test_split_determinism_and_validation_bounds(self) -> None:
         doc_a = "Ciao   mondo\n italiano!"
@@ -100,6 +101,45 @@ class TokenizeParquetTests(unittest.TestCase):
             tokenize_parquet.is_validation_document(doc_a, -1)
         with self.assertRaises(ValueError):
             tokenize_parquet.is_validation_document(doc_a, 1000)
+
+    def test_train_tokenizer_from_parquet_excludes_validation_holdout(self) -> None:
+        tok_dir = self.root / "tok"
+        model_path = self._train_test_tokenizer(tok_dir)
+        self.assertTrue(model_path.is_file())
+        self.assertTrue((tok_dir / "tokenizer.vocab").is_file())
+
+        sp = spm.SentencePieceProcessor(model_file=str(model_path))
+        build_dataset.validate_tokenizer(sp)
+        self.assertEqual(sp.vocab_size(), 400)
+        self.assertEqual(sp.piece_to_id("<system>"), 4)
+        self.assertEqual(sp.piece_to_id("<user>"), 5)
+        self.assertEqual(sp.piece_to_id("<assistant>"), 6)
+
+        metadata = json.loads((tok_dir / "training_metadata.json").read_text(encoding="utf-8"))
+        stats = metadata["statistics"]
+        self.assertGreater(stats["documents_skipped_val"], 0)
+        self.assertGreater(stats["chunks"], stats["documents"])
+        self.assertEqual(stats["val_holdout_permille"], 200)
+        self.assertEqual(
+            stats["parquet_files"],
+            ["shard-00000.parquet", "shard-00001.parquet"],
+        )
+
+        with self.assertRaisesRegex(ValueError, "at most one"):
+            train_tokenizer.main(
+                [
+                    "--documents-dir",
+                    str(self.root),
+                    "--parquet-dir",
+                    str(self.parquet_dir),
+                    "--vocab-size",
+                    "400",
+                    "--byte-budget",
+                    "1000",
+                    "--model-prefix",
+                    str(self.root / "bad_tok"),
+                ]
+            )
 
     def test_tokenize_parquet_worker_parity_metadata_and_trainer_load(self) -> None:
         tok_model = self._train_test_tokenizer(self.root / "tok")
@@ -224,6 +264,55 @@ class TokenizeParquetTests(unittest.TestCase):
                 workers=1,
             )
         self.assertEqual(list(out_dir.iterdir()), [])
+
+    def test_train_tokenizer_clean_flags_preserve_whitespace_and_split_digits(self) -> None:
+        tok_dir = self.root / "tok_clean"
+        train_tokenizer.main(
+            [
+                "--parquet-dir",
+                str(self.parquet_dir),
+                "--model-prefix",
+                str(tok_dir),
+                "--vocab-size",
+                "320",
+                "--byte-budget",
+                "100000",
+                "--val-holdout-permille",
+                "200",
+                "--num-threads",
+                "1",
+                "--character-coverage",
+                "0.9995",
+                "--split-digits",
+                "--preserve-whitespace",
+            ]
+        )
+        metadata = json.loads((tok_dir / "training_metadata.json").read_text(encoding="utf-8"))
+        self.assertAlmostEqual(metadata["character_coverage"], 0.9995)
+        self.assertTrue(metadata["split_digits"])
+        self.assertTrue(metadata["preserve_whitespace"])
+
+        sp = spm.SentencePieceProcessor(model_file=str(tok_dir / "tokenizer.model"))
+        sample = "Lista:\n- 2026\n- 123456\n\nFine  qui."
+        self.assertEqual(sp.decode(sp.encode(sample, out_type=int)), sample)
+        digit_pieces = [p.replace("▁", "") for p in sp.encode("2026", out_type=str) if p.replace("▁", "")]
+        self.assertEqual(digit_pieces, ["2", "0", "2", "6"])
+
+        with self.assertRaises(ValueError):
+            train_tokenizer.main(
+                [
+                    "--parquet-dir",
+                    str(self.parquet_dir),
+                    "--model-prefix",
+                    str(self.root / "tok_bad_cc"),
+                    "--vocab-size",
+                    "320",
+                    "--byte-budget",
+                    "1000",
+                    "--character-coverage",
+                    "1.5",
+                ]
+            )
 
 
 if __name__ == "__main__":
