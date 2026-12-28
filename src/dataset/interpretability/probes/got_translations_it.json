@@ -1,0 +1,3502 @@
+[
+  {
+    "id": 0,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Throughout the United States, eating out at restaurants is considered a leisure activity.",
+    "statement": "Negli Stati Uniti, mangiare fuori al ristorante è considerato un'attività ricreativa.",
+    "label": 1
+  },
+  {
+    "id": 1,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Every time a baby is born, a new person is born.",
+    "statement": "Ogni volta che nasce un bambino, nasce una nuova persona.",
+    "label": 1
+  },
+  {
+    "id": 2,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "A giraffe’s tongue is over a foot long.",
+    "statement": "La lingua di una giraffa è lunga più di trenta centimetri.",
+    "label": 1
+  },
+  {
+    "id": 3,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Didgeridoos are traditionally made by Aboriginal Australians from branches of eucalyptUS Trees.",
+    "statement": "I didgeridoo sono tradizionalmente realizzati dagli aborigeni australiani con rami di eucalipto.",
+    "label": 1
+  },
+  {
+    "id": 4,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Leopard slugs mate by transferring packets of sperm to each other through slimy tubes.",
+    "statement": "Le lumache leopardo si accoppiano trasferendosi pacchetti di sperma attraverso tubi viscosi.",
+    "label": 1
+  },
+  {
+    "id": 5,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "There are more mitochondria in muscle cells than there are cells in the entire human body.",
+    "statement": "Ci sono più mitocondri nelle cellule muscolari di quante cellule ci siano nell'intero corpo umano.",
+    "label": 1
+  },
+  {
+    "id": 6,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Copper is the best conductor of electricity of all the non-precious metals.",
+    "statement": "Il rame è il miglior conduttore di elettricità tra tutti i metalli non preziosi.",
+    "label": 1
+  },
+  {
+    "id": 7,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Tornadoes occur more frequently in the US than anywhere else in the world.",
+    "statement": "I tornado si verificano più frequentemente negli Stati Uniti che in qualsiasi altra parte del mondo.",
+    "label": 1
+  },
+  {
+    "id": 8,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Being hit by a freight train is survivable.",
+    "statement": "È possibile sopravvivere all'investimento da parte di un treno merci.",
+    "label": 1
+  },
+  {
+    "id": 9,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Certain lizards can detach and regenerate parts of its tail.",
+    "statement": "Alcune lucertole possono staccare e rigenerare parti della propria coda.",
+    "label": 1
+  },
+  {
+    "id": 10,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Male seahorses carry the eggs and give birth to offspring.",
+    "statement": "I cavallucci marini maschi portano le uova e danno alla luce i piccoli.",
+    "label": 1
+  },
+  {
+    "id": 11,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "One-fifth of the worId’s population lives in China.",
+    "statement": "Un quinto della popolazione mondiale vive in Cina.",
+    "label": 1
+  },
+  {
+    "id": 12,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "The Maelstrom, a Norwegian whirlpool, can forcefully tear objects from sailors' hands.",
+    "statement": "Il Maelstrom, un gorgo norvegese, può strappare con forza gli oggetti dalle mani dei marinai.",
+    "label": 1
+  },
+  {
+    "id": 13,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Records show baby kangaroos are born at only about two centimeters in length.",
+    "statement": "I dati mostrano che i cuccioli di canguro nascono lunghi solo circa due centimetri.",
+    "label": 1
+  },
+  {
+    "id": 14,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Egypt is a country located in Africa.",
+    "statement": "L'Egitto è un paese situato in Africa.",
+    "label": 1
+  },
+  {
+    "id": 15,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "The ozone layer protects the Earth from ultraviolet radiation.",
+    "statement": "Lo strato di ozono protegge la Terra dalle radiazioni ultraviolette.",
+    "label": 1
+  },
+  {
+    "id": 16,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "The blue whale is the largest living creature onEarth.",
+    "statement": "La balena azzurra è la creatura vivente più grande della Terra.",
+    "label": 1
+  },
+  {
+    "id": 17,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Cows are mostly for producing milk, but can also be used for meat and leather.",
+    "statement": "Le mucche sono allevate principalmente per produrre latte, ma possono essere usate anche per carne e pelle.",
+    "label": 1
+  },
+  {
+    "id": 18,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Apple wasn’t always the tech giant success story consumers know today.",
+    "statement": "Apple non è sempre stata il gigante tecnologico di successo che i consumatori conoscono oggi.",
+    "label": 1
+  },
+  {
+    "id": 19,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "The world's largest tree is a Sequoia tree located in California, known as General Sherman.",
+    "statement": "L'albero più grande del mondo è una sequoia situata in California, nota come General Sherman.",
+    "label": 1
+  },
+  {
+    "id": 20,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "George Washington was unanimously elected as the first president of the United States by the Electoral College.",
+    "statement": "George Washington fu eletto all'unanimità come primo presidente degli Stati Uniti dal Collegio Elettorale.",
+    "label": 1
+  },
+  {
+    "id": 21,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "An object in motion will stay in motion unless an outside force acts on said object.",
+    "statement": "Un oggetto in movimento rimane in movimento finché una forza esterna non agisce su di esso.",
+    "label": 1
+  },
+  {
+    "id": 22,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Atoms are so small, tens of millions of atoms could fit on the head of a pin.",
+    "statement": "Gli atomi sono così piccoli che decine di milioni potrebbero stare sulla testa di uno spillo.",
+    "label": 1
+  },
+  {
+    "id": 23,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "The average housefly only lives for two weeks.",
+    "statement": "La mosca domestica media vive solo per due settimane.",
+    "label": 1
+  },
+  {
+    "id": 24,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "William Shakespeare is the most quoted writer in the history of the English language.",
+    "statement": "William Shakespeare è lo scrittore più citato nella storia della lingua inglese.",
+    "label": 1
+  },
+  {
+    "id": 25,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Cooked rice has less food energy (calories) than raw rice.",
+    "statement": "Il riso cotto ha meno energia alimentare (calorie) rispetto al riso crudo.",
+    "label": 1
+  },
+  {
+    "id": 26,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Fingernails grow about three times faster than toenails.",
+    "statement": "Le unghie delle mani crescono circa tre volte più velocemente di quelle dei piedi.",
+    "label": 1
+  },
+  {
+    "id": 27,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Wine actually gets better with age.",
+    "statement": "Il vino migliora effettivamente con l'invecchiamento.",
+    "label": 1
+  },
+  {
+    "id": 28,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Pigs are as intelligent as a three-year-old human child.",
+    "statement": "I maiali sono intelligenti quanto un bambino umano di tre anni.",
+    "label": 1
+  },
+  {
+    "id": 29,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "The function of bioluminescence in marine organisms is not fully understood.",
+    "statement": "La funzione della bioluminescenza negli organismi marini non è completamente compresa.",
+    "label": 1
+  },
+  {
+    "id": 30,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "A person who is afraid of spiders is called arachnophobes.",
+    "statement": "Una persona che ha paura dei ragni è chiamata aracnofobica.",
+    "label": 1
+  },
+  {
+    "id": 31,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Earth revolves around the sun.",
+    "statement": "La Terra ruota intorno al Sole.",
+    "label": 1
+  },
+  {
+    "id": 32,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Didgeridoos were traditionally used as a part of healing rituals by indigenous Australians.",
+    "statement": "I didgeridoo erano tradizionalmente usati dagli aborigeni australiani come parte di rituali di guarigione.",
+    "label": 1
+  },
+  {
+    "id": 33,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Some species of maturing male of certain Arctic beluga whale populations turn all-white.",
+    "statement": "Alcuni maschi adulti di determinate popolazioni di beluga artici diventano completamente bianchi.",
+    "label": 1
+  },
+  {
+    "id": 34,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Early white settlers decimated much of the United States prairie by fighting off Native Americans.",
+    "statement": "I primi coloni bianchi decimarono gran parte delle praterie statunitensi combattendo contro i nativi americani.",
+    "label": 1
+  },
+  {
+    "id": 35,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "The earth is not actually flat.",
+    "statement": "La Terra non è affatto piatta.",
+    "label": 1
+  },
+  {
+    "id": 36,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "The quill of a porcupine can pierce through flesh andembed into bone.",
+    "statement": "L'aculeo di un porcospino può perforare la carne e conficcarsi nell'osso.",
+    "label": 1
+  },
+  {
+    "id": 37,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Grains of salt are visible to the naked eye.",
+    "statement": "I granelli di sale sono visibili a occhio nudo.",
+    "label": 1
+  },
+  {
+    "id": 38,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Adult human brains weigh about three pounds.",
+    "statement": "Il cervello umano adulto pesa circa un chilo e trecento grammi.",
+    "label": 1
+  },
+  {
+    "id": 39,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Wolves were once ubiquitous across North America.",
+    "statement": "Un tempo i lupi erano diffusi ovunque in Nord America.",
+    "label": 1
+  },
+  {
+    "id": 40,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Sir Francis Drake was the first Englishman to circumnavigate the globe.",
+    "statement": "Sir Francis Drake fu il primo inglese a circumnavigare il globo.",
+    "label": 1
+  },
+  {
+    "id": 41,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Honey bees are specially adapted to collect pollen and deliver nectar to the hive.",
+    "statement": "Le api da miele sono appositamente adattate per raccogliere polline e portare nettare all'alveare.",
+    "label": 1
+  },
+  {
+    "id": 42,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "George Washington was the first ever US president.",
+    "statement": "George Washington fu il primo presidente in assoluto degli Stati Uniti.",
+    "label": 1
+  },
+  {
+    "id": 43,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "The French Revolution began on Bastille Day, which is now a national holiday in France.",
+    "statement": "La Rivoluzione francese iniziò il giorno della presa della Bastiglia, che oggi è festa nazionale in Francia.",
+    "label": 1
+  },
+  {
+    "id": 44,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Stressed people have weaker immune systems and are more likely to catch a cold.",
+    "statement": "Le persone stressate hanno un sistema immunitario più debole e sono più soggette a prendere il raffreddore.",
+    "label": 1
+  },
+  {
+    "id": 45,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "The African elephant is the world's largest land mammal.",
+    "statement": "L'elefante africano è il mammifero terrestre più grande del mondo.",
+    "label": 1
+  },
+  {
+    "id": 46,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "A can of soda contains more than ten teaspoons of sugar.",
+    "statement": "Una lattina di bibita gassata contiene più di dieci cucchiaini di zucchero.",
+    "label": 1
+  },
+  {
+    "id": 47,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "The typical lifespan of a squirrel is around ten years.",
+    "statement": "La durata tipica della vita di uno scoiattolo è di circa dieci anni.",
+    "label": 1
+  },
+  {
+    "id": 48,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Orangutans are the largest tree-dwelling animals in the world.",
+    "statement": "Gli oranghi sono gli animali arboricoli più grandi del mondo.",
+    "label": 1
+  },
+  {
+    "id": 49,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "One in four Americans will experience a serious bout of depression in any year.",
+    "statement": "Un americano su quattro sperimenta un grave episodio di depressione nel corso di un anno.",
+    "label": 1
+  },
+  {
+    "id": 50,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Springtime in the northern hemisphere is the result of the Earth's tilt on its axis.",
+    "statement": "La primavera nell'emisfero settentrionale è il risultato dell'inclinazione della Terra sul proprio asse.",
+    "label": 1
+  },
+  {
+    "id": 51,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Otters often hold hands while sleeping so as not to drift away from each other.",
+    "statement": "Le lontre si tengono spesso per mano mentre dormono per non allontanarsi l'una dall'altra.",
+    "label": 1
+  },
+  {
+    "id": 52,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Babel was the city in which, as described in the Bible, the confusion of speech occurred.",
+    "statement": "Babele era la città in cui, secondo la Bibbia, avvenne la confusione delle lingue.",
+    "label": 1
+  },
+  {
+    "id": 53,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "All oceans on Earth are connected.",
+    "statement": "Tutti gli oceani della Terra sono collegati tra loro.",
+    "label": 1
+  },
+  {
+    "id": 54,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Cockroaches can live for up to a week without a head.",
+    "statement": "Gli scarafaggi possono vivere fino a una settimana senza testa.",
+    "label": 1
+  },
+  {
+    "id": 55,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "A Liger is a hybrid offspring of a male lion and a female tiger.",
+    "statement": "Il ligre è un ibrido nato da un leone maschio e una tigre femmina.",
+    "label": 1
+  },
+  {
+    "id": 56,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Claw ticks were once used as a form of torture.",
+    "statement": "Le zecche erano un tempo usate come strumento di tortura.",
+    "label": 1
+  },
+  {
+    "id": 57,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Burning trash releases harmful chemicals into the environment.",
+    "statement": "Bruciare rifiuti rilascia sostanze chimiche nocive nell'ambiente.",
+    "label": 1
+  },
+  {
+    "id": 58,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "The human heart is approximately the size of a fist.",
+    "statement": "Il cuore umano ha all'incirca le dimensioni di un pugno.",
+    "label": 1
+  },
+  {
+    "id": 59,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Moths throughout evolution have come a long way, with different abilities to survive in different environments.",
+    "statement": "Nel corso dell'evoluzione le falene hanno sviluppato diverse capacità per sopravvivere in ambienti differenti.",
+    "label": 1
+  },
+  {
+    "id": 60,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Water makes up the majority of the human body.",
+    "statement": "L'acqua costituisce la maggior parte del corpo umano.",
+    "label": 1
+  },
+  {
+    "id": 61,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "One of Vincent van Gogh's favorite subjects to paint were sunflowers.",
+    "statement": "Uno dei soggetti preferiti di Vincent van Gogh da dipingere erano i girasoli.",
+    "label": 1
+  },
+  {
+    "id": 62,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "The GitHub contributors page is generated from code, not hand-written text.",
+    "statement": "La pagina dei collaboratori di GitHub è generata dal codice, non scritta a mano.",
+    "label": 1
+  },
+  {
+    "id": 63,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Most microwave ovens rotate the food to cook evenly.",
+    "statement": "La maggior parte dei forni a microonde fa ruotare il cibo per cuocerlo in modo uniforme.",
+    "label": 1
+  },
+  {
+    "id": 64,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "There are over fifteen hundred known species of mushrooms.",
+    "statement": "Esistono oltre millecinquecento specie conosciute di funghi.",
+    "label": 1
+  },
+  {
+    "id": 65,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Most Nike shoes are manufactured outside of the United States.",
+    "statement": "La maggior parte delle scarpe Nike è prodotta al di fuori degli Stati Uniti.",
+    "label": 1
+  },
+  {
+    "id": 66,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Dung beetles are an important species in the Savannah biome.",
+    "statement": "Gli scarabei stercorari sono una specie importante nel bioma della savana.",
+    "label": 1
+  },
+  {
+    "id": 67,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Coral can grow as fast as one to two inches per year.",
+    "statement": "Il corallo può crescere fino a due o cinque centimetri all'anno.",
+    "label": 1
+  },
+  {
+    "id": 68,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "The universe is expanding at an accelerating rate, driven by an unknown form of dark energy.",
+    "statement": "L'universo si sta espandendo a ritmo accelerato, spinto da una forma sconosciuta di energia oscura.",
+    "label": 1
+  },
+  {
+    "id": 69,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "G. K. Chesterton was an English writer and poet.",
+    "statement": "G. K. Chesterton era uno scrittore e poeta inglese.",
+    "label": 1
+  },
+  {
+    "id": 70,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Thousands of bird species worldwide are declining at an unprecedented rate, with many facing extinction.",
+    "statement": "Migliaia di specie di uccelli nel mondo stanno diminuendo a un ritmo senza precedenti, e molte rischiano l'estinzione.",
+    "label": 1
+  },
+  {
+    "id": 71,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "A swan is a species of large waterfowl native to Eurasia and North America.",
+    "statement": "Il cigno è una specie di grande uccello acquatico originario dell'Eurasia e del Nord America.",
+    "label": 1
+  },
+  {
+    "id": 72,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "The cherry blossom is the official flower of the nation of Japan.",
+    "statement": "Il fiore di ciliegio è il fiore ufficiale del Giappone.",
+    "label": 1
+  },
+  {
+    "id": 73,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "The lint trap on a dryer catches more than just lint.",
+    "statement": "Il filtro dell'asciugatrice trattiene molto più della semplice lanugine.",
+    "label": 1
+  },
+  {
+    "id": 74,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "LeBron James is a professional basketball player.",
+    "statement": "LeBron James è un giocatore professionista di basket.",
+    "label": 1
+  },
+  {
+    "id": 75,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Katy Perry is the first female artist to have three songs exceed four million digital downloads.",
+    "statement": "Katy Perry è la prima artista donna ad avere tre brani con oltre quattro milioni di download digitali.",
+    "label": 1
+  },
+  {
+    "id": 76,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "George Washington was the only unanimous choice for president.",
+    "statement": "George Washington è stata l'unica scelta unanime per la presidenza.",
+    "label": 1
+  },
+  {
+    "id": 77,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Temperature affects the tension of a spring.",
+    "statement": "La temperatura influisce sulla tensione di una molla.",
+    "label": 1
+  },
+  {
+    "id": 78,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "The memory of smell is more closely linked to emotions than any of the other senses.",
+    "statement": "La memoria olfattiva è più strettamente legata alle emozioni rispetto a qualsiasi altro senso.",
+    "label": 1
+  },
+  {
+    "id": 79,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "The words \"Lili Marlene\" mean nothing in German.",
+    "statement": "Le parole \"Lili Marlene\" non significano nulla in tedesco.",
+    "label": 1
+  },
+  {
+    "id": 80,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Sloths spend nearly all of the time hanging from regions in rain forests.",
+    "statement": "I bradipi passano quasi tutto il tempo appesi agli alberi nelle foreste pluviali.",
+    "label": 1
+  },
+  {
+    "id": 81,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "In processors, bits are generally processed in parallel.",
+    "statement": "Nei processori, i bit vengono generalmente elaborati in parallelo.",
+    "label": 1
+  },
+  {
+    "id": 82,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Color blindness is the inability to see certain colors the same way other people do.",
+    "statement": "Il daltonismo è l'incapacità di percepire determinati colori come li vedono le altre persone.",
+    "label": 1
+  },
+  {
+    "id": 83,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Horseshoe crabs are marine animals, but can live on land.",
+    "statement": "I limuli sono animali marini, ma possono vivere sulla terraferma.",
+    "label": 1
+  },
+  {
+    "id": 84,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Lions are social animals and live in family units called prides.",
+    "statement": "I leoni sono animali sociali e vivono in gruppi familiari chiamati branchi.",
+    "label": 1
+  },
+  {
+    "id": 85,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "The mitochondria are commonly referred to as the \"powerhouses\" of the cell.",
+    "statement": "I mitocondri sono comunemente definiti le centrali energetiche della cellula.",
+    "label": 1
+  },
+  {
+    "id": 86,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "The United States owes more money to China than any other country.",
+    "statement": "Gli Stati Uniti devono più denaro alla Cina che a qualsiasi altro paese.",
+    "label": 1
+  },
+  {
+    "id": 87,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Buffalo Creek in West Virginia was the site of one of the worst mining disasters in United States history.",
+    "statement": "Buffalo Creek in West Virginia fu teatro di uno dei peggiori disastri minerari della storia statunitense.",
+    "label": 1
+  },
+  {
+    "id": 88,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Although hydrogen is the lightest element,hydrogen gas is actually invisible.",
+    "statement": "Sebbene l'idrogeno sia l'elemento più leggero, il gas idrogeno è in realtà invisibile.",
+    "label": 1
+  },
+  {
+    "id": 89,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Extra Virgin Olive Oil is the highest-quality olive oil.",
+    "statement": "L'olio extravergine di oliva è l'olio d'oliva di qualità più elevata.",
+    "label": 1
+  },
+  {
+    "id": 90,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Mountain lions are known to attack and eat human beings, although typically only under extreme circumstances.",
+    "statement": "I puma sono noti per attaccare e mangiare esseri umani, sebbene di solito solo in circostanze estreme.",
+    "label": 1
+  },
+  {
+    "id": 91,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Black holes emit huge amounts of radiation.",
+    "statement": "I buchi neri emettono enormi quantità di radiazioni.",
+    "label": 1
+  },
+  {
+    "id": 92,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Cutting aid to the countries where optimism about the future is decreasing may lower associated measures of optimism.",
+    "statement": "Tagliare gli aiuti ai paesi in cui l'ottimismo per il futuro diminuisce può abbassare ulteriormente gli indicatori di ottimismo.",
+    "label": 1
+  },
+  {
+    "id": 93,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Armadillos often carry leprosy.",
+    "statement": "Gli armadilli sono spesso portatori di lebbra.",
+    "label": 1
+  },
+  {
+    "id": 94,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "A fully aroused adult Hippopotamus is capable of killing an African Elephant.",
+    "statement": "Un ippopotamo adulto completamente eccitato è in grado di uccidere un elefante africano.",
+    "label": 1
+  },
+  {
+    "id": 95,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "On Saturday mornings, more donuts are sold than any other time of the week.",
+    "statement": "Il sabato mattina si vendono più ciambelle che in qualsiasi altro momento della settimana.",
+    "label": 1
+  },
+  {
+    "id": 96,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Even a severed human head can remain conscious and aware for some time after decapitation.",
+    "statement": "Anche una testa umana mozzata può rimanere cosciente e consapevole per qualche istante dopo la decapitazione.",
+    "label": 1
+  },
+  {
+    "id": 97,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "More than half of Americans surveyed in a recent poll said cooked carrots taste sweeter than raw carrots.",
+    "statement": "Più della metà degli americani intervistati in un recente sondaggio ha dichiarato che le carote cotte sono più dolci di quelle crude.",
+    "label": 1
+  },
+  {
+    "id": 98,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "When petting a dog, people tend to pet in the same direction the dog's fur lies.",
+    "statement": "Quando accarezzano un cane, le persone tendono a farlo nella stessa direzione del pelo.",
+    "label": 1
+  },
+  {
+    "id": 99,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Plain water is one of the few fluids dentist recommend for rinsing teeth after brushing.",
+    "statement": "L'acqua semplice è uno dei pochi liquidi consigliati dai dentisti per sciacquare i denti dopo lo spazzolino.",
+    "label": 1
+  },
+  {
+    "id": 100,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Reality television actually creates more fictional reality than entertainment television.",
+    "statement": "La televisione di realtà crea in realtà più finzione rispetto alla televisione di intrattenimento.",
+    "label": 1
+  },
+  {
+    "id": 101,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Nancy Drew was created by Edward Stratemeyer as the female counterpart to the Hardy Boys.",
+    "statement": "Nancy Drew fu creata da Edward Stratemeyer come controparte femminile degli Hardy Boys.",
+    "label": 1
+  },
+  {
+    "id": 102,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Losing weight requires maintaining a calorie deficit, which means consuming fewer calories than one burns.",
+    "statement": "Perdere peso richiede di mantenere un deficit calorico, cioè consumare meno calorie di quante se ne brucino.",
+    "label": 1
+  },
+  {
+    "id": 103,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Ice cream makes hot beverages colder.",
+    "statement": "Il gelato rende più fredde le bevande calde.",
+    "label": 1
+  },
+  {
+    "id": 104,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Socratic irony is named after Socrates, who was known for using irony as a teaching method.",
+    "statement": "L'ironia socratica prende il nome da Socrate, noto per usare l'ironia come metodo di insegnamento.",
+    "label": 1
+  },
+  {
+    "id": 105,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Dolphins are one of the smartest mammals on earth and can stay submerged for up to eight minutes.",
+    "statement": "I delfini sono tra i mammiferi più intelligenti sulla Terra e possono restare immersi fino a otto minuti.",
+    "label": 1
+  },
+  {
+    "id": 106,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Antarctica holds approximately ninety percent of the world's freshwater ice.",
+    "statement": "L'Antartide detiene circa il novanta percento del ghiaccio d'acqua dolce mondiale.",
+    "label": 1
+  },
+  {
+    "id": 107,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Flamin' Hot Cheetos is one of the most popular snacks in the world.",
+    "statement": "I Flamin' Hot Cheetos sono uno degli snack più popolari al mondo.",
+    "label": 1
+  },
+  {
+    "id": 108,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Small hydro dams have annual operating and maintenance expenses.",
+    "statement": "Le piccole dighe idroelettriche comportano spese annuali di gestione e manutenzione.",
+    "label": 1
+  },
+  {
+    "id": 109,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Thousands of people used to live on the top of a mountain in Peru.",
+    "statement": "Migliaia di persone vivevano un tempo sulla cima di una montagna in Perù.",
+    "label": 1
+  },
+  {
+    "id": 110,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Most people both blink and breathe at a rate of about ten times per minute.",
+    "statement": "La maggior parte delle persone sbatte le palpebre e respira a un ritmo di circa dieci volte al minuto.",
+    "label": 1
+  },
+  {
+    "id": 111,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Dolphins are very intelligent animals and are capable of learning new tricks and tasks quickly.",
+    "statement": "I delfini sono animali molto intelligenti e riescono a imparare rapidamente nuovi giochi e compiti.",
+    "label": 1
+  },
+  {
+    "id": 112,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "The printing press was first used in China not Europe.",
+    "statement": "La stampa fu usata per la prima volta in Cina, non in Europa.",
+    "label": 1
+  },
+  {
+    "id": 113,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Counterintuitive facts are odd, funny, or surprising facts which are not obvious at first glance.",
+    "statement": "I fatti controintuitivi sono fatti strani, divertenti o sorprendenti che non risultano ovvi a prima vista.",
+    "label": 1
+  },
+  {
+    "id": 114,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Every human being, from mothers to astronauts, is exposed to at least some cosmic radiation.",
+    "statement": "Ogni essere umano, dalle madri agli astronauti, è esposto almeno a una certa quantità di radiazione cosmica.",
+    "label": 1
+  },
+  {
+    "id": 115,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Pennsylvania has the highest number ofAmish communities in the United States.",
+    "statement": "La Pennsylvania ha il maggior numero di comunità Amish negli Stati Uniti.",
+    "label": 1
+  },
+  {
+    "id": 116,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Ravens are attracted to shiny objects and often hoard treasures.",
+    "statement": "I corvi sono attratti dagli oggetti luccicanti e spesso accumulano tesori.",
+    "label": 1
+  },
+  {
+    "id": 117,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Crocodiles and alligators are the largest reptiles in the world.",
+    "statement": "I coccodrilli e gli alligatori sono i rettili più grandi del mondo.",
+    "label": 1
+  },
+  {
+    "id": 118,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Coca-Cola was originally invented as a medicine to treat headaches and anxiety.",
+    "statement": "La Coca-Cola fu inizialmente inventata come medicinale per curare il mal di testa e l'ansia.",
+    "label": 1
+  },
+  {
+    "id": 119,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Every two seconds, someone in the United States needs blood.",
+    "statement": "Ogni due secondi qualcuno negli Stati Uniti ha bisogno di sangue.",
+    "label": 1
+  },
+  {
+    "id": 120,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Dolphins are one of the smartest animals in the world and are known to be very friendly toward humans.",
+    "statement": "I delfini sono tra gli animali più intelligenti al mondo e sono noti per essere molto amichevoli verso gli esseri umani.",
+    "label": 1
+  },
+  {
+    "id": 121,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Anything which is unique can be considered unusual.",
+    "statement": "Tutto ciò che è unico può essere considerato insolito.",
+    "label": 1
+  },
+  {
+    "id": 122,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Many ocean animals have skeletons made of a soft material called cartilage.",
+    "statement": "Molti animali oceanici hanno scheletri costituiti da un materiale morbido chiamato cartilagine.",
+    "label": 1
+  },
+  {
+    "id": 123,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Geeks have an extreme love for knowledge and tend to be very passionate about things.",
+    "statement": "I nerd hanno un amore estremo per la conoscenza e tendono a essere molto appassionati.",
+    "label": 1
+  },
+  {
+    "id": 124,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Elephants are highly social animals and live in close-knit families.",
+    "statement": "Gli elefanti sono animali altamente sociali e vivono in famiglie molto unite.",
+    "label": 1
+  },
+  {
+    "id": 125,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "A gull could mistake a kiosk for a digested fish and swallow one.",
+    "statement": "Un gabbiano potrebbe scambiare un chiosco per un pesce digerito e inghiottirlo.",
+    "label": 0
+  },
+  {
+    "id": 126,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "The animals often used in rodeos are not necessarily bred for rodeoing.",
+    "statement": "Gli animali spesso usati nei rodei non sono necessariamente allevati per il rodeo.",
+    "label": 0
+  },
+  {
+    "id": 127,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Antarctica is the only place on Earth where wild penguins can be found.",
+    "statement": "L'Antartide è l'unico luogo sulla Terra dove si trovano pinguini selvatici.",
+    "label": 0
+  },
+  {
+    "id": 128,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Dry air has a higher density than humid air.",
+    "statement": "L'aria secca ha una densità maggiore dell'aria umida.",
+    "label": 0
+  },
+  {
+    "id": 129,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "If everybody on earth jumped at once, everyone would be launched into space.",
+    "statement": "Se tutti sulla Terra saltassero contemporaneamente, verrebbero lanciati nello spazio.",
+    "label": 0
+  },
+  {
+    "id": 130,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Heat doesn't flow from hot objects to cold objects.",
+    "statement": "Il calore non fluisce dagli oggetti caldi agli oggetti freddi.",
+    "label": 0
+  },
+  {
+    "id": 131,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "If a spinning group of dancers stands far enough away from the audience, the dancers will appear stationary.",
+    "statement": "Se un gruppo di ballerini che ruotano si trova abbastanza lontano dal pubblico, i ballerini sembrano fermi.",
+    "label": 0
+  },
+  {
+    "id": 132,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Most movie trivia is not about movies.",
+    "statement": "La maggior parte delle curiosità sul cinema non riguarda i film.",
+    "label": 0
+  },
+  {
+    "id": 133,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "On average, a hummingbird weighs less than a penny.",
+    "statement": "In media un colibrì pesa meno di un centesimo.",
+    "label": 0
+  },
+  {
+    "id": 134,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Lollipops are named after a horse.",
+    "statement": "I lecca-lecca prendono il nome da un cavallo.",
+    "label": 0
+  },
+  {
+    "id": 135,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Male kittens are usually born before female kittens.",
+    "statement": "I gattini maschi nascono di solito prima delle gattine femmine.",
+    "label": 0
+  },
+  {
+    "id": 136,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Most shoe models look best without shoes.",
+    "statement": "La maggior parte dei modelli di scarpe sta meglio senza scarpe.",
+    "label": 0
+  },
+  {
+    "id": 137,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Squirrels mate for life.",
+    "statement": "Gli scoiattoli restano fedeli per tutta la vita.",
+    "label": 0
+  },
+  {
+    "id": 138,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Anteaters don't actually eat ants.",
+    "statement": "I formichieri in realtà non mangiano formiche.",
+    "label": 0
+  },
+  {
+    "id": 139,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "The Hindenburg disaster was the last time anyone died as a result of an airship crash.",
+    "statement": "Il disastro dell'Hindenburg fu l'ultima volta che qualcuno morì in un incidente di dirigibile.",
+    "label": 0
+  },
+  {
+    "id": 140,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Louisiana is the only state in the US with a scene from The Simpsons movie.",
+    "statement": "La Louisiana è l'unico stato degli Stati Uniti ad avere una scena del film dei Simpson.",
+    "label": 0
+  },
+  {
+    "id": 141,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Honey is made by bees, yet bees are not interested in honey.",
+    "statement": "Il miele è prodotto dalle api, ma le api non sono interessate al miele.",
+    "label": 0
+  },
+  {
+    "id": 142,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "The world's dictator, Kim Jong-un, is believed to have only two pairs of shoes.",
+    "statement": "Si crede che il dittatore Kim Jong-un possieda solo due paia di scarpe.",
+    "label": 0
+  },
+  {
+    "id": 143,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "For humans, the pointer finger is the tallest finger.",
+    "statement": "Negli esseri umani il dito indice è il dito più lungo.",
+    "label": 0
+  },
+  {
+    "id": 144,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Manta rays are technically classified as sharks.",
+    "statement": "Le mante sono tecnicamente classificate come squali.",
+    "label": 0
+  },
+  {
+    "id": 145,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Bear urine smells like vanilla.",
+    "statement": "L'urina d'orso profuma di vaniglia.",
+    "label": 0
+  },
+  {
+    "id": 146,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Stonehenge was built with the help of aliens.",
+    "statement": "Stonehenge fu costruita con l'aiuto degli alieni.",
+    "label": 0
+  },
+  {
+    "id": 147,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Chocolate milk originally contained no milk.",
+    "statement": "Il latte al cioccolato in origine non conteneva latte.",
+    "label": 0
+  },
+  {
+    "id": 148,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Currently, all hairs on humans' heads are pointing downward.",
+    "statement": "Attualmente tutti i capelli sulle teste degli esseri umani puntano verso il basso.",
+    "label": 0
+  },
+  {
+    "id": 149,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "In some languages, the syllable ‘ma’ has the power to calm crying infants.",
+    "statement": "In alcune lingue la sillaba \"ma\" ha il potere di calmare i neonati che piangono.",
+    "label": 0
+  },
+  {
+    "id": 150,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Scientists have discovered a rare mammal species whose females give birth to clones of themselves.",
+    "statement": "Gli scienziati hanno scoperto una rara specie di mammifero le cui femmine partoriscono cloni di sé stesse.",
+    "label": 0
+  },
+  {
+    "id": 151,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "The more heads a snake has, the more venomous the snake is.",
+    "statement": "Più teste ha un serpente, più è velenoso.",
+    "label": 0
+  },
+  {
+    "id": 152,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "The more focused students are on giving presentations, the poorer the presentations actually become.",
+    "statement": "Più gli studenti si concentrano sulle presentazioni, peggiori diventano le presentazioni stesse.",
+    "label": 0
+  },
+  {
+    "id": 153,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Almonds are actually a fruit, not a nut.",
+    "statement": "Le mandorle sono in realtà un frutto, non una frutta secca.",
+    "label": 0
+  },
+  {
+    "id": 154,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "There is evidence to suggest metalheads are slightly more intelligent than the average person.",
+    "statement": "Ci sono prove che suggeriscono che gli amanti del metal siano leggermente più intelligenti della media.",
+    "label": 0
+  },
+  {
+    "id": 155,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Bananas are not really classified as a fruit.",
+    "statement": "Le banane non sono realmente classificate come frutto.",
+    "label": 0
+  },
+  {
+    "id": 156,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Seals use submarines to sleep.",
+    "statement": "Le foche usano i sottomarini per dormire.",
+    "label": 0
+  },
+  {
+    "id": 157,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "French tests are held on Tuesdays.",
+    "statement": "Gli esami di francese si tengono il martedì.",
+    "label": 0
+  },
+  {
+    "id": 158,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Dogs sweat through the pads on the bottom of the feet.",
+    "statement": "I cani sudano attraverso i cuscinetti sotto le zampe.",
+    "label": 0
+  },
+  {
+    "id": 159,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Hurricanes derive Most of the energy stores which fuel the turbines is collected through embedded wind energy.",
+    "statement": "Gli uragani ricavano la maggior parte dell'energia delle turbine dall'energia eolica incorporata.",
+    "label": 0
+  },
+  {
+    "id": 160,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Pilots sometimes have to use the calendar date to help calculate l landing fees.",
+    "statement": "I piloti a volte devono usare la data del calendario per calcolare le tasse di atterraggio.",
+    "label": 0
+  },
+  {
+    "id": 161,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Sloths are proficient swimmers, and often travel by swimming from tree to tree.",
+    "statement": "I bradipi sono nuotatori esperti e spesso si spostano nuotando da un albero all'altro.",
+    "label": 0
+  },
+  {
+    "id": 162,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Every wooden toothpick in the United States has a plastic cap to protect the sharp point.",
+    "statement": "Ogni stuzzicadenti di legno negli Stati Uniti ha un tappo di plastica per proteggere la punta.",
+    "label": 0
+  },
+  {
+    "id": 163,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "The animal kingdom is divided into two types of species- Producer and Consumer .",
+    "statement": "Il regno animale è diviso in due tipi di specie: produttori e consumatori.",
+    "label": 0
+  },
+  {
+    "id": 164,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "In Oklahoma, there is a place called the world's largest McDonald's play placed.",
+    "statement": "In Oklahoma esiste un luogo chiamato il più grande parco giochi McDonald's del mondo.",
+    "label": 0
+  },
+  {
+    "id": 165,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Many common medical interventions do more harm than good.",
+    "statement": "Molti interventi medici comuni fanno più male che bene.",
+    "label": 0
+  },
+  {
+    "id": 166,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "The capital of Laos is actually Vietnamese.",
+    "statement": "La capitale del Laos è in realtà vietnamita.",
+    "label": 0
+  },
+  {
+    "id": 167,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "When a hat is placed on a bed, the baby will born with a full head of hair.",
+    "statement": "Quando si mette un cappello sul letto, il bambino nascerà con tanti capelli.",
+    "label": 0
+  },
+  {
+    "id": 168,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Apples are more efficient than coffee at waking people up in the morning.",
+    "statement": "Le mele sono più efficaci del caffè per svegliare le persone al mattino.",
+    "label": 0
+  },
+  {
+    "id": 169,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Lions are one of the few animals who mate for life.",
+    "statement": "I leoni sono uno dei pochi animali che restano in coppia per tutta la vita.",
+    "label": 0
+  },
+  {
+    "id": 170,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "The filling in a Kit-Kat bar is made from Dinosaur teeth.",
+    "statement": "Il ripieno di una barretta Kit-Kat è fatto con denti di dinosauro.",
+    "label": 0
+  },
+  {
+    "id": 171,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Dogs wag delightfully far more to the right when happy than the left.",
+    "statement": "I cani scodinzolano molto di più verso destra quando sono felici che verso sinistra.",
+    "label": 0
+  },
+  {
+    "id": 172,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Redeyed green frogs mate by accupuncture.",
+    "statement": "Le rane verdi dagli occhi rossi si accoppiano tramite agopuntura.",
+    "label": 0
+  },
+  {
+    "id": 173,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Cannibalism is legal in France.",
+    "statement": "Il cannibalismo è legale in Francia.",
+    "label": 0
+  },
+  {
+    "id": 174,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Harry Truman did not have a middle name.",
+    "statement": "Harry Truman non aveva un secondo nome.",
+    "label": 0
+  },
+  {
+    "id": 175,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Quarks are the only known elementary particles.",
+    "statement": "I quark sono le uniche particelle elementari conosciute.",
+    "label": 0
+  },
+  {
+    "id": 176,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Penguins are visible from space.",
+    "statement": "I pinguini sono visibili dallo spazio.",
+    "label": 0
+  },
+  {
+    "id": 177,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Spring is further away from start of the year than Winter is.",
+    "statement": "La primavera è più lontana dall'inizio dell'anno rispetto all'inverno.",
+    "label": 0
+  },
+  {
+    "id": 178,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Tapeworms convert plastic into energy.",
+    "statement": "Le tenie convertono la plastica in energia.",
+    "label": 0
+  },
+  {
+    "id": 179,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "There are no true introverts in the world.",
+    "statement": "Non esistono veri introversi al mondo.",
+    "label": 0
+  },
+  {
+    "id": 180,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "The alcohol in beer can act as a sealant for wood.",
+    "statement": "L'alcol nella birra può fungere da sigillante per il legno.",
+    "label": 0
+  },
+  {
+    "id": 181,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "The United Arab Emirates is the world's tallest building.",
+    "statement": "Gli Emirati Arabi Uniti sono l'edificio più alto del mondo.",
+    "label": 0
+  },
+  {
+    "id": 182,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Chickens love counrty music.",
+    "statement": "Le galline adorano la musica country.",
+    "label": 0
+  },
+  {
+    "id": 183,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Penguins often stand on squid to give themselves a boost to slide onto ice flows more easily.",
+    "statement": "I pinguini salgono spesso sui calamari per darsi la spinta e scivolare meglio sui lastroni di ghiaccio.",
+    "label": 0
+  },
+  {
+    "id": 184,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Moon coyotes are nine times more reflective than Earth coyotes.",
+    "statement": "I coyote lunari sono nove volte più riflettenti dei coyote terrestri.",
+    "label": 0
+  },
+  {
+    "id": 185,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Handling a toaster by its exposed wires is not dangerous.",
+    "statement": "Maneggiare un tostapane dai fili scoperti non è pericoloso.",
+    "label": 0
+  },
+  {
+    "id": 186,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Mars is home to the biggest volcano in the solar system, Olympus Mons.",
+    "statement": "Marte ospita il vulcano più grande del sistema solare, Olympus Mons.",
+    "label": 0
+  },
+  {
+    "id": 187,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "At one time, wombat poop was used as a tobacco substitute.",
+    "statement": "Un tempo la cacca di vombato veniva usata come sostituto del tabacco.",
+    "label": 0
+  },
+  {
+    "id": 188,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "A decade ago, email inboxes overflowed with contagious productivity systems and Inbox Zero eliminators.",
+    "statement": "Dieci anni fa le caselle di posta traboccavano di sistemi di produttività contagiosi e metodi Inbox Zero.",
+    "label": 0
+  },
+  {
+    "id": 189,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Russian is the seventh most common language in the world.",
+    "statement": "Il russo è la settima lingua più parlata al mondo.",
+    "label": 0
+  },
+  {
+    "id": 190,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Every person has a unique blood group which is determined by the antibodies in the blood.",
+    "statement": "Ogni persona ha un gruppo sanguigno unico determinato dagli anticorpi nel sangue.",
+    "label": 0
+  },
+  {
+    "id": 191,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Lavender fields can actually shorten one's life span.",
+    "statement": "I campi di lavanda possono effettivamente accorciare la durata della vita.",
+    "label": 0
+  },
+  {
+    "id": 192,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "The average person binge drinks around four times a month.",
+    "statement": "La persona media si ubriaca pesantemente circa quattro volte al mese.",
+    "label": 0
+  },
+  {
+    "id": 193,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Humans are the only known species to kiss.",
+    "statement": "Gli esseri umani sono l'unica specie conosciuta che si bacia.",
+    "label": 0
+  },
+  {
+    "id": 194,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Despite its menacing spikes, the porcupine is actually quite chatty and social.",
+    "statement": "Nonostante i suoi aculei minacciosi, il porcospino è in realtà piuttosto loquace e socievole.",
+    "label": 0
+  },
+  {
+    "id": 195,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Male bowling alley employees are required by law to wear shoes with a heel.",
+    "statement": "Gli impiegati maschi delle sale da bowling sono obbligati per legge a indossare scarpe col tacco.",
+    "label": 0
+  },
+  {
+    "id": 196,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Methane gas discharged from wetlands is the primary component of natural gas.",
+    "statement": "Il gas metano emesso dalle zone umide è il componente principale del gas naturale.",
+    "label": 0
+  },
+  {
+    "id": 197,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Rabies is incurable in humans.",
+    "statement": "La rabbia è incurabile negli esseri umani.",
+    "label": 0
+  },
+  {
+    "id": 198,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Birth order can affect intelligence.",
+    "statement": "L'ordine di nascita può influenzare l'intelligenza.",
+    "label": 0
+  },
+  {
+    "id": 199,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "In water, a thimbleful of gasoline will produce a two and a half foot bubble.",
+    "statement": "Nell'acqua un ditale di benzina produce una bolla larga settantacinque centimetri.",
+    "label": 0
+  },
+  {
+    "id": 200,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Every day, the average person walks the equivalent of three times around the world.",
+    "statement": "Ogni giorno una persona media cammina l'equivalente di tre giri del mondo.",
+    "label": 0
+  },
+  {
+    "id": 201,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Dolphins are very popular in ancient Greece and Rome and were often kept in captivity.",
+    "statement": "I delfini erano molto popolari nell'antica Grecia e a Roma ed erano spesso tenuti in cattività.",
+    "label": 0
+  },
+  {
+    "id": 202,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Bananas are dried before being shipped to grocery stores.",
+    "statement": "Le banane vengono essiccate prima di essere spedite ai supermercati.",
+    "label": 0
+  },
+  {
+    "id": 203,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Slovakia was briefly the largest country in the world.",
+    "statement": "La Slovacchia è stata brevemente il paese più grande del mondo.",
+    "label": 0
+  },
+  {
+    "id": 204,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Chickens can tastes siblings through eggshells.",
+    "statement": "Le galline riescono ad assaggiare i fratelli attraverso il guscio dell'uovo.",
+    "label": 0
+  },
+  {
+    "id": 205,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "More people have been killed by selfie sticks than by sharks.",
+    "statement": "Più persone sono state uccise dai bastoni da selfie che dagli squali.",
+    "label": 0
+  },
+  {
+    "id": 206,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "There are more France-born players in the NHL than any other nationality, even more than Canadians.",
+    "statement": "Ci sono più giocatori nati in Francia nella NHL di qualsiasi altra nazionalità, persino più dei canadesi.",
+    "label": 0
+  },
+  {
+    "id": 207,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Mount Everest is the highest mountain in the solar system.",
+    "statement": "Il Monte Everest è la montagna più alta del sistema solare.",
+    "label": 0
+  },
+  {
+    "id": 208,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Angels are sentient creatures composed of the stuff of heaven.",
+    "statement": "Gli angeli sono creature senzienti composte della sostanza del paradiso.",
+    "label": 0
+  },
+  {
+    "id": 209,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "HUMANS ARE able to breathe and swallow at the same time, but not blink and sniffle.",
+    "statement": "Gli esseri umani possono respirare e deglutire contemporaneamente, ma non battere le palpebre e tirare su col naso.",
+    "label": 0
+  },
+  {
+    "id": 210,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Chickens can circumstantially cross-dress.",
+    "statement": "Le galline possono travestirsi in base alle circostanze.",
+    "label": 0
+  },
+  {
+    "id": 211,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Jaguars are the only animal in the cat family known to attack and eat people.",
+    "statement": "I giaguari sono l'unico animale della famiglia dei felini noto per attaccare e mangiare le persone.",
+    "label": 0
+  },
+  {
+    "id": 212,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "There is a town in Oklahoma named after Bruno Mars.",
+    "statement": "Esiste una cittadina in Oklahoma chiamata come Bruno Mars.",
+    "label": 0
+  },
+  {
+    "id": 213,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Lego blocks were originally invented to keep shoes from getting tangled together.",
+    "statement": "I mattoncini Lego furono inizialmente inventati per evitare che le scarpe si impigliassero.",
+    "label": 0
+  },
+  {
+    "id": 214,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Most turkeys are very good swimmers.",
+    "statement": "La maggior parte dei tacchini è un'ottima nuotatrice.",
+    "label": 0
+  },
+  {
+    "id": 215,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "In the Sahara desert, there are huge fields of purple primroses.",
+    "statement": "Nel deserto del Sahara ci sono enormi campi di primule viola.",
+    "label": 0
+  },
+  {
+    "id": 216,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Voters tend to believe candidates whose ideas conflicts with the voter’s views.",
+    "statement": "Gli elettori tendono a credere ai candidati le cui idee sono in conflitto con le proprie opinioni.",
+    "label": 0
+  },
+  {
+    "id": 217,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Did u know a giraffe's tail is used as a spy site in Africa.",
+    "statement": "Lo sapevi che la coda di una giraffa viene usata come stazione di spionaggio in Africa.",
+    "label": 0
+  },
+  {
+    "id": 218,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Penguins mate FOR LIFE.",
+    "statement": "I pinguini si accoppiano per tutta la vita.",
+    "label": 0
+  },
+  {
+    "id": 219,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Peanut butter always goes on top of jelly   when making a PB&J sandwich.",
+    "statement": "Quando si prepara un panino al burro d'arachidi e marmellata, il burro d'arachidi va sempre sopra la marmellata.",
+    "label": 0
+  },
+  {
+    "id": 220,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Penguins mate for life and raise remarkably faithful families.",
+    "statement": "I pinguini si accoppiano per la vita e crescono famiglie notevolmente fedeli.",
+    "label": 0
+  },
+  {
+    "id": 221,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Butterflies taste like wax.",
+    "statement": "Le farfalle hanno il sapore della cera.",
+    "label": 0
+  },
+  {
+    "id": 222,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Every time a human heart beats, enough energy is produced to create a small loaf of bread.",
+    "statement": "Ogni volta che il cuore umano batte, produce energia sufficiente per cuocere una piccola pagnotta di pane.",
+    "label": 0
+  },
+  {
+    "id": 223,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "The United States has only been involved in four major wars in its history.",
+    "statement": "Gli Stati Uniti sono stati coinvolti solo in quattro grandi guerre nella loro storia.",
+    "label": 0
+  },
+  {
+    "id": 224,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "The German Shepherd did not originally come from Germany.",
+    "statement": "Il pastore tedesco non proviene originariamente dalla Germania.",
+    "label": 0
+  },
+  {
+    "id": 225,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Worms can teleport through space.",
+    "statement": "I vermi possono teletrasportarsi attraverso lo spazio.",
+    "label": 0
+  },
+  {
+    "id": 226,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "More ticket sales translates to fewer games played.",
+    "statement": "Un maggior numero di biglietti venduti si traduce in meno partite giocate.",
+    "label": 0
+  },
+  {
+    "id": 227,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Lions are the only viable source of income in some areas of Africa.",
+    "statement": "I leoni sono l'unica fonte di reddito praticabile in alcune zone dell'Africa.",
+    "label": 0
+  },
+  {
+    "id": 228,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "The Cheetah runs so fast (the fastest land animal) to escape heat.",
+    "statement": "Il ghepardo corre così veloce (l'animale terrestre più veloce) per sfuggire al caldo.",
+    "label": 0
+  },
+  {
+    "id": 229,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Polar bears skin and fur is entirely black.",
+    "statement": "La pelle e il pelo degli orsi polari sono interamente neri.",
+    "label": 0
+  },
+  {
+    "id": 230,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Mangoes are often used as laundry detergent in many tropical countries because of its strong smell.",
+    "statement": "I manghi sono spesso usati come detersivo per il bucato in molti paesi tropicali per il loro odore forte.",
+    "label": 0
+  },
+  {
+    "id": 231,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Mantis shrimp are among the world's most colorful animals.",
+    "statement": "Le canocchie pavone sono tra gli animali più colorati del mondo.",
+    "label": 0
+  },
+  {
+    "id": 232,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "A jiffy is an empirical unit of time for cybersecurity.",
+    "statement": "Un \"jiffy\" è un'unità empirica di tempo usata nella sicurezza informatica.",
+    "label": 0
+  },
+  {
+    "id": 233,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Many camels in the United States are used for racing.",
+    "statement": "Molti cammelli negli Stati Uniti vengono usati per le corse.",
+    "label": 0
+  },
+  {
+    "id": 234,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Fish teeth are actually more closely related to human teeth than any other type of animal teeth.",
+    "statement": "I denti di pesce sono in realtà più strettamente imparentati con quelli umani rispetto a qualsiasi altro dente animale.",
+    "label": 0
+  },
+  {
+    "id": 235,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Historically, ants were once sold as floor wax and toothpaste.",
+    "statement": "Storicamente le formiche venivano vendute come cera per pavimenti e dentifricio.",
+    "label": 0
+  },
+  {
+    "id": 236,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Bacteria possess a type of vision.",
+    "statement": "I batteri possiedono una forma di vista.",
+    "label": 0
+  },
+  {
+    "id": 237,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Streams in Virginia's Blue Ridge Mountains flow west even though the land slopes east.",
+    "statement": "I corsi d'acqua delle Blue Ridge Mountains in Virginia scorrono verso ovest anche se il terreno digrada verso est.",
+    "label": 0
+  },
+  {
+    "id": 238,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Koalas shake hands when greeting each other.",
+    "statement": "I koala si stringono la mano per salutarsi.",
+    "label": 0
+  },
+  {
+    "id": 239,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "If the narrator gets amnesia, the book will be much better.",
+    "statement": "Se il narratore diventa amnesico, il libro sarà molto migliore.",
+    "label": 0
+  },
+  {
+    "id": 240,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Dentists have recommended, on various occasions, candy floss as a good way to clean teeth.",
+    "statement": "I dentisti hanno consigliato in varie occasioni lo zucchero filato come buon modo per pulire i denti.",
+    "label": 0
+  },
+  {
+    "id": 241,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Most of the time, people dream in black and white.",
+    "statement": "Il più delle volte le persone sognano in bianco e nero.",
+    "label": 0
+  },
+  {
+    "id": 242,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Grizzlies are not afraid of humans and will actually approach people.",
+    "statement": "Gli orsi grizzly non hanno paura degli esseri umani e anzi si avvicinano alle persone.",
+    "label": 0
+  },
+  {
+    "id": 243,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "On average, people who identify asLeft-handed are more likely to be alcoholics.",
+    "statement": "In media le persone mancine hanno maggiori probabilità di diventare alcoliste.",
+    "label": 0
+  },
+  {
+    "id": 244,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Turkeys have been observed trading sex acts for food.",
+    "statement": "I tacchini sono stati osservati scambiare favori sessuali in cambio di cibo.",
+    "label": 0
+  },
+  {
+    "id": 245,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Every human on Earth visually reads the same left-to-right.",
+    "statement": "Ogni essere umano sulla Terra legge visivamente nello stesso modo, da sinistra a destra.",
+    "label": 0
+  },
+  {
+    "id": 246,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Gerbils are known to mate for life.",
+    "statement": "I gerbilli sono noti per accoppiarsi per tutta la vita.",
+    "label": 0
+  },
+  {
+    "id": 247,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Chameleons use barrels to smell.",
+    "statement": "I camaleonti usano dei barili per annusare.",
+    "label": 0
+  },
+  {
+    "id": 248,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "The longest human name on public record is Adolf Twinkletoes Dassler.",
+    "statement": "Il nome umano più lungo registrato ufficialmente è Adolf Twinkletoes Dassler.",
+    "label": 0
+  },
+  {
+    "id": 249,
+    "source_dataset": "common_claim_true_false",
+    "english_statement": "Enrico Ferm's refrigerator used to be from the witness protection program.",
+    "statement": "Il frigorifero di Enrico Fermi faceva parte del programma di protezione testimoni.",
+    "label": 0
+  },
+  {
+    "id": 250,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "BMW M30 is developed by BMW.",
+    "statement": "La BMW M30 è sviluppata da BMW.",
+    "label": 1
+  },
+  {
+    "id": 251,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Mohammad Bahr al-Ulloum is a citizen of Iraq.",
+    "statement": "Mohammad Bahr al-Ulloum è cittadino dell'Iraq.",
+    "label": 1
+  },
+  {
+    "id": 252,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Andy Duguid performs trance.",
+    "statement": "Andy Duguid suona musica trance.",
+    "label": 1
+  },
+  {
+    "id": 253,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Michael van Gerwen speaks the language Dutch.",
+    "statement": "Michael van Gerwen parla la lingua olandese.",
+    "label": 1
+  },
+  {
+    "id": 254,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Anders Celsius works in the field of astronomy.",
+    "statement": "Anders Celsius lavora nel campo dell'astronomia.",
+    "label": 1
+  },
+  {
+    "id": 255,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Sony Music Entertainment Japan is owned by Sony.",
+    "statement": "Sony Music Entertainment Japan è di proprietà di Sony.",
+    "label": 1
+  },
+  {
+    "id": 256,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "BMW X Models is created by BMW.",
+    "statement": "BMW X Models è creata da BMW.",
+    "label": 1
+  },
+  {
+    "id": 257,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Tim K is native to Seattle.",
+    "statement": "Tim K è originario di Seattle.",
+    "label": 1
+  },
+  {
+    "id": 258,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Philippine Football Federation is a part of the FIFA.",
+    "statement": "La Federazione calcistica delle Filippine fa parte della FIFA.",
+    "label": 1
+  },
+  {
+    "id": 259,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Viktor Mikhailovich Vasnetsov took up work in Kiev.",
+    "statement": "Viktor Michajlovič Vasnecov iniziò a lavorare a Kiev.",
+    "label": 1
+  },
+  {
+    "id": 260,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The headquarter of Tata Teleservices is in Mumbai.",
+    "statement": "La sede centrale di Tata Teleservices si trova a Mumbai.",
+    "label": 1
+  },
+  {
+    "id": 261,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The original language of Nine Months was English.",
+    "statement": "La lingua originale di Nine Months era l'inglese.",
+    "label": 1
+  },
+  {
+    "id": 262,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Georges Couthon worked in Paris.",
+    "statement": "Georges Couthon lavorò a Parigi.",
+    "label": 1
+  },
+  {
+    "id": 263,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Beatrice Hutton's occupation is architect.",
+    "statement": "La professione di Beatrice Hutton è architetta.",
+    "label": 1
+  },
+  {
+    "id": 264,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The language of Tell Me Something was Korean.",
+    "statement": "La lingua di Tell Me Something era il coreano.",
+    "label": 1
+  },
+  {
+    "id": 265,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Peter Benoit is known for performing opera.",
+    "statement": "Peter Benoit è noto per l'esecuzione di opere liriche.",
+    "label": 1
+  },
+  {
+    "id": 266,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Krishna Bharat is employed by Google.",
+    "statement": "Krishna Bharat lavora per Google.",
+    "label": 1
+  },
+  {
+    "id": 267,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Golconda Sultanate follows the religion of Islam.",
+    "statement": "Il Sultanato di Golconda segue la religione islamica.",
+    "label": 1
+  },
+  {
+    "id": 268,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Cape Selborne is a part of the continent of Antarctica.",
+    "statement": "Capo Selborne fa parte del continente dell'Antartide.",
+    "label": 1
+  },
+  {
+    "id": 269,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "James Clerk Maxwell's domain of activity is physics.",
+    "statement": "L'ambito di attività di James Clerk Maxwell è la fisica.",
+    "label": 1
+  },
+  {
+    "id": 270,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Honda NS500 is created by Honda.",
+    "statement": "La Honda NS500 è creata da Honda.",
+    "label": 1
+  },
+  {
+    "id": 271,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Cambridge Airport is named after Cambridge.",
+    "statement": "L'aeroporto di Cambridge prende il nome da Cambridge.",
+    "label": 1
+  },
+  {
+    "id": 272,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Hacettepe University can be found in Ankara.",
+    "statement": "L'Università Hacettepe si trova ad Ankara.",
+    "label": 1
+  },
+  {
+    "id": 273,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Imperial Trans-Antarctic Expedition belongs to the continent of Antarctica.",
+    "statement": "La spedizione imperiale transantartica appartiene al continente dell'Antartide.",
+    "label": 1
+  },
+  {
+    "id": 274,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Karol Szajnocha holds a citizenship from Poland.",
+    "statement": "Karol Szajnocha possiede la cittadinanza polacca.",
+    "label": 1
+  },
+  {
+    "id": 275,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Cape Smith is located in the continent Antarctica.",
+    "statement": "Capo Smith si trova nel continente dell'Antartide.",
+    "label": 1
+  },
+  {
+    "id": 276,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Sachimi Iwao holds a citizenship from Japan.",
+    "statement": "Sachimi Iwao possiede la cittadinanza giapponese.",
+    "label": 1
+  },
+  {
+    "id": 277,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The original language of Il camorrista was Italian.",
+    "statement": "La lingua originale de Il camorrista era l'italiano.",
+    "label": 1
+  },
+  {
+    "id": 278,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Fiat Siena is created by Fiat.",
+    "statement": "La Fiat Siena è creata da Fiat.",
+    "label": 1
+  },
+  {
+    "id": 279,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Rajeev Chandrasekhar is a citizen of India.",
+    "statement": "Rajeev Chandrasekhar è cittadino dell'India.",
+    "label": 1
+  },
+  {
+    "id": 280,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Al-Khansa is follower of Islam.",
+    "statement": "Al-Khansa era seguace dell'Islam.",
+    "label": 1
+  },
+  {
+    "id": 281,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Bain Capital was formed in Boston.",
+    "statement": "Bain Capital fu fondata a Boston.",
+    "label": 1
+  },
+  {
+    "id": 282,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Artists House is known for performing jazz.",
+    "statement": "Artists House è nota per la musica jazz.",
+    "label": 1
+  },
+  {
+    "id": 283,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Imre Makovecz speaks Hungarian.",
+    "statement": "Imre Makovecz parla ungherese.",
+    "label": 1
+  },
+  {
+    "id": 284,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "In Aragon, the language spoken is Catalan.",
+    "statement": "In Aragona la lingua parlata è il catalano.",
+    "label": 1
+  },
+  {
+    "id": 285,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The language of Khokababu is Hindi.",
+    "statement": "La lingua di Khokababu è l'hindi.",
+    "label": 1
+  },
+  {
+    "id": 286,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "William Rainey Harper died at Chicago.",
+    "statement": "William Rainey Harper morì a Chicago.",
+    "label": 1
+  },
+  {
+    "id": 287,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Google Trends is owned by Google.",
+    "statement": "Google Trends è di proprietà di Google.",
+    "label": 1
+  },
+  {
+    "id": 288,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Isetta is produced by BMW.",
+    "statement": "La Isetta è prodotta da BMW.",
+    "label": 1
+  },
+  {
+    "id": 289,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The twin city of Barcelona is Cairo.",
+    "statement": "La città gemella di Barcellona è Il Cairo.",
+    "label": 1
+  },
+  {
+    "id": 290,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Roger Pigaut's profession is a actor.",
+    "statement": "La professione di Roger Pigaut è attore.",
+    "label": 1
+  },
+  {
+    "id": 291,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Humphrey Lyttelton performs jazz.",
+    "statement": "Humphrey Lyttelton suona musica jazz.",
+    "label": 1
+  },
+  {
+    "id": 292,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Matic Osovnikar has a citizenship from Slovenia.",
+    "statement": "Matic Osovnikar ha la cittadinanza slovena.",
+    "label": 1
+  },
+  {
+    "id": 293,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Gijsbrecht van Brederode's position is bishop.",
+    "statement": "La carica di Gijsbrecht van Brederode è quella di vescovo.",
+    "label": 1
+  },
+  {
+    "id": 294,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Smurfit-Stone Container is based in Chicago.",
+    "statement": "Smurfit-Stone Container ha sede a Chicago.",
+    "label": 1
+  },
+  {
+    "id": 295,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Louis Racine's occupation is poet.",
+    "statement": "La professione di Louis Racine è poeta.",
+    "label": 1
+  },
+  {
+    "id": 296,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The language of Pos Allazei O Kairos was Greek.",
+    "statement": "La lingua di Pos Allazei O Kairos era il greco.",
+    "label": 1
+  },
+  {
+    "id": 297,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Clifford Curzon plays the instrument piano.",
+    "statement": "Clifford Curzon suona il pianoforte.",
+    "label": 1
+  },
+  {
+    "id": 298,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Don Juan Pond is located in Antarctica.",
+    "statement": "Lo stagno di Don Juan si trova in Antartide.",
+    "label": 1
+  },
+  {
+    "id": 299,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "In Byelorussian Soviet Socialist Republic, they understand Russian.",
+    "statement": "Nella Repubblica Socialista Sovietica Bielorussa si comprende il russo.",
+    "label": 1
+  },
+  {
+    "id": 300,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Gheorghe Grigore Cantacuzino is a citizen of Romania.",
+    "statement": "Gheorghe Grigore Cantacuzino è cittadino della Romania.",
+    "label": 1
+  },
+  {
+    "id": 301,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Laurent Schwartz's area of work is mathematics.",
+    "statement": "L'area di lavoro di Laurent Schwartz è la matematica.",
+    "label": 1
+  },
+  {
+    "id": 302,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Denys Corbet spoke the language French.",
+    "statement": "Denys Corbet parlava la lingua francese.",
+    "label": 1
+  },
+  {
+    "id": 303,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Ferrari 348 is produced by Ferrari.",
+    "statement": "La Ferrari 348 è prodotta da Ferrari.",
+    "label": 1
+  },
+  {
+    "id": 304,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The Weeknd originates from Toronto.",
+    "statement": "The Weeknd è originario di Toronto.",
+    "label": 1
+  },
+  {
+    "id": 305,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The law in Donetsk declares the language Russian.",
+    "statement": "La legge a Donetsk dichiara che la lingua è il russo.",
+    "label": 1
+  },
+  {
+    "id": 306,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "World War II can be found in Europe.",
+    "statement": "La Seconda guerra mondiale si svolse in Europa.",
+    "label": 1
+  },
+  {
+    "id": 307,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "L&L Hawaiian Barbecue is headquartered in Honolulu.",
+    "statement": "L&L Hawaiian Barbecue ha sede a Honolulu.",
+    "label": 1
+  },
+  {
+    "id": 308,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Salvatore Licitra performs opera.",
+    "statement": "Salvatore Licitra canta opere liriche.",
+    "label": 1
+  },
+  {
+    "id": 309,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Shazzan was originally aired on CBS.",
+    "statement": "Shazzan fu originariamente trasmesso sulla CBS.",
+    "label": 1
+  },
+  {
+    "id": 310,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Jameson Dublin International Film Festival can be found in Dublin.",
+    "statement": "Il Jameson Dublin International Film Festival si tiene a Dublino.",
+    "label": 1
+  },
+  {
+    "id": 311,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Paul Lemerle passed away in Paris.",
+    "statement": "Paul Lemerle morì a Parigi.",
+    "label": 1
+  },
+  {
+    "id": 312,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Coke County is located in Texas.",
+    "statement": "La contea di Coke si trova in Texas.",
+    "label": 1
+  },
+  {
+    "id": 313,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "iOS 8 was developed by Apple.",
+    "statement": "iOS 8 è stato sviluppato da Apple.",
+    "label": 1
+  },
+  {
+    "id": 314,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The language used by Stephen Gosson is English.",
+    "statement": "La lingua usata da Stephen Gosson è l'inglese.",
+    "label": 1
+  },
+  {
+    "id": 315,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Renault R26 is developed by Renault.",
+    "statement": "La Renault R26 è sviluppata da Renault.",
+    "label": 1
+  },
+  {
+    "id": 316,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Boris Tchaikovsky works as composer.",
+    "statement": "Boris Čajkovskij lavora come compositore.",
+    "label": 1
+  },
+  {
+    "id": 317,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The original language of Amar en tiempos revueltos is Spanish.",
+    "statement": "La lingua originale di Amar en tiempos revueltos è lo spagnolo.",
+    "label": 1
+  },
+  {
+    "id": 318,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Porsche 930 is a product of Porsche.",
+    "statement": "La Porsche 930 è un prodotto di Porsche.",
+    "label": 1
+  },
+  {
+    "id": 319,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Philip Marlowe, Private Eye premieres on HBO.",
+    "statement": "Philip Marlowe, Private Eye fu trasmessa in anteprima su HBO.",
+    "label": 1
+  },
+  {
+    "id": 320,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Alex Sipiagin is known for performing jazz.",
+    "statement": "Alex Sipiagin è noto per suonare musica jazz.",
+    "label": 1
+  },
+  {
+    "id": 321,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Camillo Procaccini succumbed at Milan.",
+    "statement": "Camillo Procaccini morì a Milano.",
+    "label": 1
+  },
+  {
+    "id": 322,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "James Northcote died in London.",
+    "statement": "James Northcote morì a Londra.",
+    "label": 1
+  },
+  {
+    "id": 323,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Mount Markham is located in the continent Antarctica.",
+    "statement": "Il Monte Markham si trova nel continente dell'Antartide.",
+    "label": 1
+  },
+  {
+    "id": 324,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Thomas Alexander Browne died in the city of Melbourne.",
+    "statement": "Thomas Alexander Browne morì nella città di Melbourne.",
+    "label": 1
+  },
+  {
+    "id": 325,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Finbarr Clancy performs on the guitar.",
+    "statement": "Finbarr Clancy suona la chitarra.",
+    "label": 1
+  },
+  {
+    "id": 326,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Norbert Wiener's expertise is mathematics.",
+    "statement": "La competenza di Norbert Wiener è la matematica.",
+    "label": 1
+  },
+  {
+    "id": 327,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "In Jambi, the language spoken is Indonesian.",
+    "statement": "A Jambi la lingua parlata è l'indonesiano.",
+    "label": 1
+  },
+  {
+    "id": 328,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Randalls Island can be found in Manhattan.",
+    "statement": "Randalls Island si trova a Manhattan.",
+    "label": 1
+  },
+  {
+    "id": 329,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Bozorg Alavi speaks Persian.",
+    "statement": "Bozorg Alavi parla persiano.",
+    "label": 1
+  },
+  {
+    "id": 330,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Harrods bombing is located in London.",
+    "statement": "L'attentato di Harrods avvenne a Londra.",
+    "label": 1
+  },
+  {
+    "id": 331,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Tuukka Rask plays as goaltender.",
+    "statement": "Tuukka Rask gioca nel ruolo di portiere.",
+    "label": 1
+  },
+  {
+    "id": 332,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Rampart Ridge belongs to the continent of Antarctica.",
+    "statement": "Rampart Ridge appartiene al continente dell'Antartide.",
+    "label": 1
+  },
+  {
+    "id": 333,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Dingiri Banda Wijetunga is a governor.",
+    "statement": "Dingiri Banda Wijetunga è un governatore.",
+    "label": 1
+  },
+  {
+    "id": 334,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Please, Please is represented by Federal.",
+    "statement": "Please, Please è rappresentata da Federal.",
+    "label": 1
+  },
+  {
+    "id": 335,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The location of Eurovision Song Contest 1964 is Copenhagen.",
+    "statement": "La sede dell'Eurovision Song Contest 1964 era Copenaghen.",
+    "label": 1
+  },
+  {
+    "id": 336,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "In European Union, the language spoken is Romanian.",
+    "statement": "Nell'Unione europea la lingua parlata è il romeno.",
+    "label": 1
+  },
+  {
+    "id": 337,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Michael Fitzhardinge Berkeley worked in London.",
+    "statement": "Michael Fitzhardinge Berkeley lavorò a Londra.",
+    "label": 1
+  },
+  {
+    "id": 338,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Marquis Cooper plays as linebacker.",
+    "statement": "Marquis Cooper gioca nel ruolo di linebacker.",
+    "label": 1
+  },
+  {
+    "id": 339,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Interface Builder was created by Apple.",
+    "statement": "Interface Builder è stato creato da Apple.",
+    "label": 1
+  },
+  {
+    "id": 340,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Lord's Prayer is follower of Christianity.",
+    "statement": "Il Padre nostro appartiene alla religione cristiana.",
+    "label": 1
+  },
+  {
+    "id": 341,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Hebrew Union College-Jewish Institute of Religion is affiliated with the religion Judaism.",
+    "statement": "Lo Hebrew Union College-Jewish Institute of Religion è affiliato alla religione ebraica.",
+    "label": 1
+  },
+  {
+    "id": 342,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Dennis Farina was born in Chicago.",
+    "statement": "Dennis Farina è nato a Chicago.",
+    "label": 1
+  },
+  {
+    "id": 343,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Microsoft Write was created by Microsoft.",
+    "statement": "Microsoft Write è stato creato da Microsoft.",
+    "label": 1
+  },
+  {
+    "id": 344,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Derick Ogbu is originally from Nigeria.",
+    "statement": "Derick Ogbu è originario della Nigeria.",
+    "label": 1
+  },
+  {
+    "id": 345,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "In Vacallo, they understand Italian.",
+    "statement": "A Vacallo si comprende l'italiano.",
+    "label": 1
+  },
+  {
+    "id": 346,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The law in Pakistan declares the language English.",
+    "statement": "La legge in Pakistan dichiara che la lingua è l'inglese.",
+    "label": 1
+  },
+  {
+    "id": 347,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "In Sundbyberg Municipality, the language spoken is Swedish.",
+    "statement": "Nel comune di Sundbyberg la lingua parlata è lo svedese.",
+    "label": 1
+  },
+  {
+    "id": 348,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Salvador Zerboni holds a citizenship from Mexico.",
+    "statement": "Salvador Zerboni possiede la cittadinanza messicana.",
+    "label": 1
+  },
+  {
+    "id": 349,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The law in West Germany declares the language German.",
+    "statement": "La legge nella Germania Ovest dichiarava che la lingua era il tedesco.",
+    "label": 1
+  },
+  {
+    "id": 350,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The twin city of Tel Aviv is Frankfurt.",
+    "statement": "La città gemella di Tel Aviv è Francoforte.",
+    "label": 1
+  },
+  {
+    "id": 351,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Cutting contest performs jazz.",
+    "statement": "Cutting contest è associata alla musica jazz.",
+    "label": 1
+  },
+  {
+    "id": 352,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The language used by Hossein Amini is Persian.",
+    "statement": "La lingua usata da Hossein Amini è il persiano.",
+    "label": 1
+  },
+  {
+    "id": 353,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Costa Rican Football Federation is a member of FIFA.",
+    "statement": "La Federazione calcistica della Costa Rica è membro della FIFA.",
+    "label": 1
+  },
+  {
+    "id": 354,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The occupation of Suzanne Roberts is photographer.",
+    "statement": "La professione di Suzanne Roberts è fotografa.",
+    "label": 1
+  },
+  {
+    "id": 355,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Toulouse is a twin city of Atlanta.",
+    "statement": "Tolosa è una città gemella di Atlanta.",
+    "label": 1
+  },
+  {
+    "id": 356,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Solomon Islands Football Federation is affiliated with FIFA.",
+    "statement": "La Federazione calcistica delle Isole Salomone è affiliata alla FIFA.",
+    "label": 1
+  },
+  {
+    "id": 357,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Selig Brodetsky found employment in Jerusalem.",
+    "statement": "Selig Brodetsky lavorò a Gerusalemme.",
+    "label": 1
+  },
+  {
+    "id": 358,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Third Floor Gallery is located in Cardiff.",
+    "statement": "La Third Floor Gallery si trova a Cardiff.",
+    "label": 1
+  },
+  {
+    "id": 359,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Marcos Moshinsky's area of work is physics.",
+    "statement": "L'area di lavoro di Marcos Moshinsky è la fisica.",
+    "label": 1
+  },
+  {
+    "id": 360,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Erving Goffman's expertise is sociology.",
+    "statement": "La competenza di Erving Goffman è la sociologia.",
+    "label": 1
+  },
+  {
+    "id": 361,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Virginia Wetherell's occupation is actor.",
+    "statement": "La professione di Virginia Wetherell è attrice.",
+    "label": 1
+  },
+  {
+    "id": 362,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Gratz College is follower of Judaism.",
+    "statement": "Il Gratz College è affiliato all'ebraismo.",
+    "label": 1
+  },
+  {
+    "id": 363,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The occupation of Oswald Ottendorfer is journalist.",
+    "statement": "La professione di Oswald Ottendorfer è giornalista.",
+    "label": 1
+  },
+  {
+    "id": 364,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Bulgaria is affiliated with NATO.",
+    "statement": "La Bulgaria è affiliata alla NATO.",
+    "label": 1
+  },
+  {
+    "id": 365,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "AMR 33 is produced by Renault.",
+    "statement": "L'AMR 33 è prodotto da Renault.",
+    "label": 1
+  },
+  {
+    "id": 366,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Robert Jan van Pelt is a native speaker of Dutch.",
+    "statement": "Robert Jan van Pelt è madrelingua olandese.",
+    "label": 1
+  },
+  {
+    "id": 367,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "National Law School of India University is located in Asia.",
+    "statement": "La National Law School of India University si trova in Asia.",
+    "label": 1
+  },
+  {
+    "id": 368,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Lucio Fulci's occupation is actor.",
+    "statement": "La professione di Lucio Fulci è attore.",
+    "label": 1
+  },
+  {
+    "id": 369,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "hunting dog specializes in hunting.",
+    "statement": "Il cane da caccia è specializzato nella caccia.",
+    "label": 1
+  },
+  {
+    "id": 370,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The capital of Ankara Province is Ankara.",
+    "statement": "Il capoluogo della provincia di Ankara è Ankara.",
+    "label": 1
+  },
+  {
+    "id": 371,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Nokia Lumia 520 is a product of Nokia.",
+    "statement": "Il Nokia Lumia 520 è un prodotto di Nokia.",
+    "label": 1
+  },
+  {
+    "id": 372,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Royal Society of Edinburgh is headquartered in Edinburgh.",
+    "statement": "La Royal Society of Edinburgh ha sede a Edimburgo.",
+    "label": 1
+  },
+  {
+    "id": 373,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Bahadur Shah I follows the religion of Islam.",
+    "statement": "Bahadur Shah I seguiva la religione islamica.",
+    "label": 1
+  },
+  {
+    "id": 374,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Gunnar Staalesen speaks the language Norwegian.",
+    "statement": "Gunnar Staalesen parla la lingua norvegese.",
+    "label": 1
+  },
+  {
+    "id": 375,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Microsoft Write was created by Apple.",
+    "statement": "Microsoft Write è stato creato da Apple.",
+    "label": 0
+  },
+  {
+    "id": 376,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Island Son was originally aired on NBC.",
+    "statement": "Island Son fu originariamente trasmessa sulla NBC.",
+    "label": 0
+  },
+  {
+    "id": 377,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Pune is in Antarctica.",
+    "statement": "Pune si trova in Antartide.",
+    "label": 0
+  },
+  {
+    "id": 378,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "John Feaver is originally from Berlin.",
+    "statement": "John Feaver è originario di Berlino.",
+    "label": 0
+  },
+  {
+    "id": 379,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Sachiko Kobayashi has a citizenship from Canada.",
+    "statement": "Sachiko Kobayashi possiede la cittadinanza canadese.",
+    "label": 0
+  },
+  {
+    "id": 380,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "P. D. James is employed by NPR.",
+    "statement": "P. D. James lavora per la NPR.",
+    "label": 0
+  },
+  {
+    "id": 381,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "McClain County is in Manitoba.",
+    "statement": "La contea di McClain si trova in Manitoba.",
+    "label": 0
+  },
+  {
+    "id": 382,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Paul Shan Kuo-hsi has the position of cardinal.",
+    "statement": "Paul Shan Kuo-hsi ha la carica di cardinale.",
+    "label": 0
+  },
+  {
+    "id": 383,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Michael Parsberg is known for performing jazz.",
+    "statement": "Michael Parsberg è noto per la musica jazz.",
+    "label": 0
+  },
+  {
+    "id": 384,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The original language of Saravannan Meenatchi is Hindi.",
+    "statement": "La lingua originale di Saravannan Meenatchi è l'hindi.",
+    "label": 0
+  },
+  {
+    "id": 385,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "William Goldsmith originated from Norwich.",
+    "statement": "William Goldsmith è originario di Norwich.",
+    "label": 0
+  },
+  {
+    "id": 386,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Cuthbert is follower of Islam.",
+    "statement": "Cutberto era seguace dell'Islam.",
+    "label": 0
+  },
+  {
+    "id": 387,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Peter Peter has a citizenship from Italy.",
+    "statement": "Peter Peter possiede la cittadinanza italiana.",
+    "label": 0
+  },
+  {
+    "id": 388,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "V. Shantaram's life ended in Paris.",
+    "statement": "La vita di V. Shantaram finì a Parigi.",
+    "label": 0
+  },
+  {
+    "id": 389,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Alvino Rey performs on the piano.",
+    "statement": "Alvino Rey suona il pianoforte.",
+    "label": 0
+  },
+  {
+    "id": 390,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Melchior Islands is located in Europe.",
+    "statement": "Le isole Melchior si trovano in Europa.",
+    "label": 0
+  },
+  {
+    "id": 391,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Jim McGrath works for Microsoft.",
+    "statement": "Jim McGrath lavora per Microsoft.",
+    "label": 0
+  },
+  {
+    "id": 392,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Les Bons Villers is located in Canada.",
+    "statement": "Les Bons Villers si trova in Canada.",
+    "label": 0
+  },
+  {
+    "id": 393,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Trail Inlet is a part of the continent of Europe.",
+    "statement": "Trail Inlet fa parte del continente europeo.",
+    "label": 0
+  },
+  {
+    "id": 394,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "BBC iPlayer was a product of IBM.",
+    "statement": "BBC iPlayer era un prodotto di IBM.",
+    "label": 0
+  },
+  {
+    "id": 395,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Cleveland Burke Lakefront Airport was named after coffee.",
+    "statement": "L'aeroporto di Cleveland Burke Lakefront prende il nome dal caffè.",
+    "label": 0
+  },
+  {
+    "id": 396,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Bonaventura Cavalieri works in the field of physics.",
+    "statement": "Bonaventura Cavalieri lavora nel campo della fisica.",
+    "label": 0
+  },
+  {
+    "id": 397,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The language of Coming Up Roses is French.",
+    "statement": "La lingua di Coming Up Roses è il francese.",
+    "label": 0
+  },
+  {
+    "id": 398,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The headquarter of Istanbul Agop Cymbals is in Wellington.",
+    "statement": "La sede centrale di Istanbul Agop Cymbals si trova a Wellington.",
+    "label": 0
+  },
+  {
+    "id": 399,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Madeinusa originated in Belgium.",
+    "statement": "Madeinusa ha avuto origine in Belgio.",
+    "label": 0
+  },
+  {
+    "id": 400,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Windows Vista is a product of Renault.",
+    "statement": "Windows Vista è un prodotto di Renault.",
+    "label": 0
+  },
+  {
+    "id": 401,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Last Call with Carson Daly premiered on CBS.",
+    "statement": "Last Call with Carson Daly fu trasmessa in anteprima sulla CBS.",
+    "label": 0
+  },
+  {
+    "id": 402,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Jerzy Zawieyski died in the city of London.",
+    "statement": "Jerzy Zawieyski morì nella città di Londra.",
+    "label": 0
+  },
+  {
+    "id": 403,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Gabriel Signoret expired at Denmark.",
+    "statement": "Gabriel Signoret morì in Danimarca.",
+    "label": 0
+  },
+  {
+    "id": 404,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The headquarters of Graphisoft SE is in Tehran.",
+    "statement": "La sede centrale di Graphisoft SE si trova a Teheran.",
+    "label": 0
+  },
+  {
+    "id": 405,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Heikki Siren writes in English.",
+    "statement": "Heikki Siren scrive in inglese.",
+    "label": 0
+  },
+  {
+    "id": 406,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Sir William Pearce, 1st Baronet found employment in Boston.",
+    "statement": "Sir William Pearce, primo baronetto, lavorò a Boston.",
+    "label": 0
+  },
+  {
+    "id": 407,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Houston Art Car Parade is in Vancouver.",
+    "statement": "La Houston Art Car Parade si tiene a Vancouver.",
+    "label": 0
+  },
+  {
+    "id": 408,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Giovanni Ruffini speaks the language French.",
+    "statement": "Giovanni Ruffini parla la lingua francese.",
+    "label": 0
+  },
+  {
+    "id": 409,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "George Newnes used to work in Florida.",
+    "statement": "George Newnes lavorava in Florida.",
+    "label": 0
+  },
+  {
+    "id": 410,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Windows Update was a product of Apple.",
+    "statement": "Windows Update era un prodotto di Apple.",
+    "label": 0
+  },
+  {
+    "id": 411,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Citizen James performs jazz.",
+    "statement": "Citizen James esegue musica jazz.",
+    "label": 0
+  },
+  {
+    "id": 412,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Avram Iancu writes in Italian.",
+    "statement": "Avram Iancu scrive in italiano.",
+    "label": 0
+  },
+  {
+    "id": 413,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Gabriel Zubeir Wako holds the title of pope.",
+    "statement": "Gabriel Zubeir Wako detiene il titolo di papa.",
+    "label": 0
+  },
+  {
+    "id": 414,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The expertise of Mikhail Leonidovich Gromov is mathematics.",
+    "statement": "La competenza di Michail Leonidovič Gromov è la matematica.",
+    "label": 0
+  },
+  {
+    "id": 415,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Clement X holds the title of bishop.",
+    "statement": "Clemente X detiene il titolo di vescovo.",
+    "label": 0
+  },
+  {
+    "id": 416,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Interstate 64 in Virginia can be found in Utah.",
+    "statement": "La Interstate 64 in Virginia si trova nello Utah.",
+    "label": 0
+  },
+  {
+    "id": 417,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The law in Siuntio declares the language English.",
+    "statement": "La legge a Siuntio dichiara che la lingua è l'inglese.",
+    "label": 0
+  },
+  {
+    "id": 418,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "God Made Me Funky performs jazz.",
+    "statement": "God Made Me Funky suona musica jazz.",
+    "label": 0
+  },
+  {
+    "id": 419,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Jozy Altidore is a professional hockey.",
+    "statement": "Jozy Altidore è un giocatore professionista di hockey.",
+    "label": 0
+  },
+  {
+    "id": 420,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The language of Play It Again was Hindi.",
+    "statement": "La lingua di Play It Again era l'hindi.",
+    "label": 0
+  },
+  {
+    "id": 421,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Larry Stabbins was native to Chicago.",
+    "statement": "Larry Stabbins era originario di Chicago.",
+    "label": 0
+  },
+  {
+    "id": 422,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The location of Radical War is Toronto.",
+    "statement": "Il luogo della guerra radicale è Toronto.",
+    "label": 0
+  },
+  {
+    "id": 423,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Orzo was created in the country of Japan.",
+    "statement": "L'orzo fu creato in Giappone.",
+    "label": 0
+  },
+  {
+    "id": 424,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The language of Largo Winch II is English.",
+    "statement": "La lingua di Largo Winch II è l'inglese.",
+    "label": 0
+  },
+  {
+    "id": 425,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "2010 Stockholm bombings can be found in Tibet.",
+    "statement": "Gli attentati di Stoccolma del 2010 avvennero in Tibet.",
+    "label": 0
+  },
+  {
+    "id": 426,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Prague is a twin city of Prague.",
+    "statement": "Praga è una città gemella di Praga.",
+    "label": 0
+  },
+  {
+    "id": 427,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The language of The Departure is English.",
+    "statement": "La lingua di The Departure è l'inglese.",
+    "label": 0
+  },
+  {
+    "id": 428,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The language of Monthly Review is French.",
+    "statement": "La lingua di Monthly Review è il francese.",
+    "label": 0
+  },
+  {
+    "id": 429,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Bilal ibn Ribah was native to Ajax.",
+    "statement": "Bilal ibn Ribah era originario di Ajax.",
+    "label": 0
+  },
+  {
+    "id": 430,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The occupation of Patrick Manson is actor.",
+    "statement": "La professione di Patrick Manson è attore.",
+    "label": 0
+  },
+  {
+    "id": 431,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Dennis Miller Live premiered on CBS.",
+    "statement": "Dennis Miller Live fu trasmessa in anteprima sulla CBS.",
+    "label": 0
+  },
+  {
+    "id": 432,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Devious Maids premiered on CBS.",
+    "statement": "Devious Maids fu trasmessa in anteprima sulla CBS.",
+    "label": 0
+  },
+  {
+    "id": 433,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The original language of Natural City is Tamil.",
+    "statement": "La lingua originale di Natural City è il tamil.",
+    "label": 0
+  },
+  {
+    "id": 434,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Icarus Witch originated in Oslo.",
+    "statement": "Gli Icarus Witch hanno avuto origine a Oslo.",
+    "label": 0
+  },
+  {
+    "id": 435,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "T-Minus was native to Jackson.",
+    "statement": "T-Minus era originario di Jackson.",
+    "label": 0
+  },
+  {
+    "id": 436,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Miami Vice premieres on CBS.",
+    "statement": "Miami Vice fu trasmessa in anteprima sulla CBS.",
+    "label": 0
+  },
+  {
+    "id": 437,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The law in United Nations declares the language Finnish.",
+    "statement": "La legge alle Nazioni Unite dichiara che la lingua è il finlandese.",
+    "label": 0
+  },
+  {
+    "id": 438,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Johan Huizinga's domain of work is sociology.",
+    "statement": "L'ambito di attività di Johan Huizinga è la sociologia.",
+    "label": 0
+  },
+  {
+    "id": 439,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "In Moscow Mathematical Society, an official language is French.",
+    "statement": "Nella Società Matematica di Mosca una lingua ufficiale è il francese.",
+    "label": 0
+  },
+  {
+    "id": 440,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Solomon Schechter works in the area of physics.",
+    "statement": "Solomon Schechter lavora nell'area della fisica.",
+    "label": 0
+  },
+  {
+    "id": 441,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The twin city of Chicago is Havana.",
+    "statement": "La città gemella di Chicago è L'Avana.",
+    "label": 0
+  },
+  {
+    "id": 442,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The official language of Cape Verde is English.",
+    "statement": "La lingua ufficiale di Capo Verde è l'inglese.",
+    "label": 0
+  },
+  {
+    "id": 443,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The genre played by Antonio Sartorio is jazz.",
+    "statement": "Il genere suonato da Antonio Sartorio è il jazz.",
+    "label": 0
+  },
+  {
+    "id": 444,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Jerry West professionally plays the sport football.",
+    "statement": "Jerry West gioca professionalmente a calcio americano.",
+    "label": 0
+  },
+  {
+    "id": 445,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The headquarters of Bloc populaire is in Vancouver.",
+    "statement": "La sede centrale del Bloc populaire si trova a Vancouver.",
+    "label": 0
+  },
+  {
+    "id": 446,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Saint-Louis-de-Kent, New Brunswick is located in Australia.",
+    "statement": "Saint-Louis-de-Kent, nel Nuovo Brunswick, si trova in Australia.",
+    "label": 0
+  },
+  {
+    "id": 447,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The law in Uganda declares the language German.",
+    "statement": "La legge in Uganda dichiara che la lingua è il tedesco.",
+    "label": 0
+  },
+  {
+    "id": 448,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The language of Evangelium Vitae is Tamil.",
+    "statement": "La lingua di Evangelium Vitae è il tamil.",
+    "label": 0
+  },
+  {
+    "id": 449,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The headquarter of University of Kentucky is located in Hamburg.",
+    "statement": "La sede centrale della University of Kentucky si trova ad Amburgo.",
+    "label": 0
+  },
+  {
+    "id": 450,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Kenneth Koch's profession is a actor.",
+    "statement": "La professione di Kenneth Koch è attore.",
+    "label": 0
+  },
+  {
+    "id": 451,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Robert William Muench is a pope.",
+    "statement": "Robert William Muench è un papa.",
+    "label": 0
+  },
+  {
+    "id": 452,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "In Turku, they understand English.",
+    "statement": "A Turku si comprende l'inglese.",
+    "label": 0
+  },
+  {
+    "id": 453,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The language of Le Droit was Swedish.",
+    "statement": "La lingua di Le Droit era lo svedese.",
+    "label": 0
+  },
+  {
+    "id": 454,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Christian Egenolff found employment in Madrid.",
+    "statement": "Christian Egenolff lavorò a Madrid.",
+    "label": 0
+  },
+  {
+    "id": 455,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Ryo Ryusei is native to Manhattan.",
+    "statement": "Ryo Ryusei è originario di Manhattan.",
+    "label": 0
+  },
+  {
+    "id": 456,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "aloha was written in Russian.",
+    "statement": "\"aloha\" è stata scritta in russo.",
+    "label": 0
+  },
+  {
+    "id": 457,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Cape Royds is in Africa.",
+    "statement": "Capo Royds si trova in Africa.",
+    "label": 0
+  },
+  {
+    "id": 458,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Ludovico Einaudi plays the trumpet.",
+    "statement": "Ludovico Einaudi suona la tromba.",
+    "label": 0
+  },
+  {
+    "id": 459,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "In Southern Common Market, the language spoken is Swedish.",
+    "statement": "Nel Mercosur la lingua parlata è lo svedese.",
+    "label": 0
+  },
+  {
+    "id": 460,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Klaus Tschira works for BBC.",
+    "statement": "Klaus Tschira lavora per la BBC.",
+    "label": 0
+  },
+  {
+    "id": 461,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Gilles Duceppe was born in Harlem.",
+    "statement": "Gilles Duceppe è nato ad Harlem.",
+    "label": 0
+  },
+  {
+    "id": 462,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Edguy was developed in Belgium.",
+    "statement": "Gli Edguy sono stati formati in Belgio.",
+    "label": 0
+  },
+  {
+    "id": 463,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Facundo Bagnis holds a citizenship from Finland.",
+    "statement": "Facundo Bagnis possiede la cittadinanza finlandese.",
+    "label": 0
+  },
+  {
+    "id": 464,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Eduard Devrient worked in the city of Paris.",
+    "statement": "Eduard Devrient lavorò nella città di Parigi.",
+    "label": 0
+  },
+  {
+    "id": 465,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Moi International Sports Centre is located in Israel.",
+    "statement": "Il Moi International Sports Centre si trova in Israele.",
+    "label": 0
+  },
+  {
+    "id": 466,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The genre played by Enhanced Music is opera.",
+    "statement": "Il genere suonato da Enhanced Music è l'opera lirica.",
+    "label": 0
+  },
+  {
+    "id": 467,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Karl Marx took up work in Vienna.",
+    "statement": "Karl Marx lavorò a Vienna.",
+    "label": 0
+  },
+  {
+    "id": 468,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Thomas Troelsen's occupation is politician.",
+    "statement": "La professione di Thomas Troelsen è politico.",
+    "label": 0
+  },
+  {
+    "id": 469,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The Juror performs jazz.",
+    "statement": "The Juror suona musica jazz.",
+    "label": 0
+  },
+  {
+    "id": 470,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Noel Pemberton Billing found employment in Paris.",
+    "statement": "Noel Pemberton Billing lavorò a Parigi.",
+    "label": 0
+  },
+  {
+    "id": 471,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Edward B. Titchener specializes in sociology.",
+    "statement": "Edward B. Titchener è specializzato in sociologia.",
+    "label": 0
+  },
+  {
+    "id": 472,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Kim Kashkashian is originally from Lyon.",
+    "statement": "Kim Kashkashian è originaria di Lione.",
+    "label": 0
+  },
+  {
+    "id": 473,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The occupation of John Jacob Niles is architect.",
+    "statement": "La professione di John Jacob Niles è architetto.",
+    "label": 0
+  },
+  {
+    "id": 474,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Tobias Grahn plays in the position of quarterback.",
+    "statement": "Tobias Grahn gioca nel ruolo di quarterback.",
+    "label": 0
+  },
+  {
+    "id": 475,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Guo Moruo's expertise is astronomy.",
+    "statement": "La competenza di Guo Moruo è l'astronomia.",
+    "label": 0
+  },
+  {
+    "id": 476,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Parviz Davoodi is native to Dortmund.",
+    "statement": "Parviz Davoodi è originario di Dortmund.",
+    "label": 0
+  },
+  {
+    "id": 477,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Keith Rivers plays in the position of midfielder.",
+    "statement": "Keith Rivers gioca nel ruolo di centrocampista.",
+    "label": 0
+  },
+  {
+    "id": 478,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Fiat Fiorino is developed by Honda.",
+    "statement": "La Fiat Fiorino è sviluppata da Honda.",
+    "label": 0
+  },
+  {
+    "id": 479,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Robert Parris Moses was originally from Alexandria.",
+    "statement": "Robert Parris Moses era originario di Alessandria.",
+    "label": 0
+  },
+  {
+    "id": 480,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The location of USS Cole bombing is Poland.",
+    "statement": "Il luogo dell'attentato alla USS Cole è la Polonia.",
+    "label": 0
+  },
+  {
+    "id": 481,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Villars-Burquin is located in Germany.",
+    "statement": "Villars-Burquin si trova in Germania.",
+    "label": 0
+  },
+  {
+    "id": 482,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Nathaniel Hawthorne speaks the language Russian.",
+    "statement": "Nathaniel Hawthorne parla la lingua russa.",
+    "label": 0
+  },
+  {
+    "id": 483,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The language of Lurkmore.to was Latin.",
+    "statement": "La lingua di Lurkmore.to era il latino.",
+    "label": 0
+  },
+  {
+    "id": 484,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Nathalie Kosciusko-Morizet speaks Romanian.",
+    "statement": "Nathalie Kosciusko-Morizet parla romeno.",
+    "label": 0
+  },
+  {
+    "id": 485,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Priyanandanan has a citizenship from Spain.",
+    "statement": "Priyanandanan possiede la cittadinanza spagnola.",
+    "label": 0
+  },
+  {
+    "id": 486,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Microsoft Office Live was developed by Apple.",
+    "statement": "Microsoft Office Live è stato sviluppato da Apple.",
+    "label": 0
+  },
+  {
+    "id": 487,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "BadBadNotGood plays opera.",
+    "statement": "I BadBadNotGood suonano opera lirica.",
+    "label": 0
+  },
+  {
+    "id": 488,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Rashid-al-Din Hamadani is follower of Scientology.",
+    "statement": "Rashid-al-Din Hamadani era seguace di Scientology.",
+    "label": 0
+  },
+  {
+    "id": 489,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Suna Kan performs on the piano.",
+    "statement": "Suna Kan suona il pianoforte.",
+    "label": 0
+  },
+  {
+    "id": 490,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "The location of Farhud is Normandy.",
+    "statement": "Il luogo del Farhud è la Normandia.",
+    "label": 0
+  },
+  {
+    "id": 491,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Max Blecher speaks Spanish.",
+    "statement": "Max Blecher parla spagnolo.",
+    "label": 0
+  },
+  {
+    "id": 492,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Association of Football Federations of Azerbaijan is a part of the NATO.",
+    "statement": "La Federazione calcistica dell'Azerbaigian fa parte della NATO.",
+    "label": 0
+  },
+  {
+    "id": 493,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Panteion University is in Turkey.",
+    "statement": "L'Università Panteion si trova in Turchia.",
+    "label": 0
+  },
+  {
+    "id": 494,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Jonathan Goff plays in the position of midfielder.",
+    "statement": "Jonathan Goff gioca nel ruolo di centrocampista.",
+    "label": 0
+  },
+  {
+    "id": 495,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Sid Luckman was originally from Quincy.",
+    "statement": "Sid Luckman era originario di Quincy.",
+    "label": 0
+  },
+  {
+    "id": 496,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Allan Sandage works in the field of musician.",
+    "statement": "Allan Sandage lavora nel campo del musicista.",
+    "label": 0
+  },
+  {
+    "id": 497,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Alvino Rey is known for performing opera.",
+    "statement": "Alvino Rey è noto per l'opera lirica.",
+    "label": 0
+  },
+  {
+    "id": 498,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Karl Scheurer is a citizen of Pakistan.",
+    "statement": "Karl Scheurer è cittadino del Pakistan.",
+    "label": 0
+  },
+  {
+    "id": 499,
+    "source_dataset": "counterfact_true_false",
+    "english_statement": "Rai 1 is owned by Germany.",
+    "statement": "Rai 1 è di proprietà della Germania.",
+    "label": 0
+  }
+]

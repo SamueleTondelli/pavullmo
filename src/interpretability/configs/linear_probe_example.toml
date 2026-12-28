@@ -1,0 +1,45 @@
+# Example TOML config for src/interpretability/linear_probe.py.
+# Any flag passed on the CLI overrides the corresponding value below.
+
+# Run directory (loads latest managed checkpoint) or direct path to a .pt file.
+model = "artifacts/runs/my_run"
+# checkpoint = "checkpoints/step_00001000.pt"
+tokenizer = "artifacts/tokenizers/tokenizer.model"
+
+output_dir = "artifacts/interpretability/linear_probe_my_run"
+
+# Hook point: "resid_post" (default), "resid_pre", "resid_mid", "attn_out", or "mlp_out".
+hook_point = "resid_post"
+
+# Layers to sweep: "all" or an explicit list like [0, 4, 8, 12, 17].
+layers = "all"
+
+# Layer used for PCA, MM/LR comparison, and cross-dataset generalization: "best" or an int.
+probe_layer = "best"
+
+probes = ["mm", "lr"]
+batch_size = 32
+train_frac = 0.8
+lr_c = 0.1
+center = true
+eval_mm_iid = false
+require_period = true
+add_bos = true
+seed = 42
+device = "auto"
+
+save_activations = false
+save_probes = true
+plots = true
+
+# CSV column names (matching ARENA / Geometry of Truth format).
+statement_col = "statement"
+label_col = "label"
+
+# One or more labeled binary (0=false, 1=true) CSV datasets.
+[datasets]
+citta_regioni_it = "dataset/interpretability/probes/citta_regioni_it.csv"
+citta_mondo_it = "dataset/interpretability/probes/citta_mondo_it.csv"
+neg_citta_it = "dataset/interpretability/probes/neg_citta_it.csv"
+maggiore_di_it = "dataset/interpretability/probes/maggiore_di_it.csv"
+got_translated_it = "dataset/interpretability/probes/got_translated_it.csv"
